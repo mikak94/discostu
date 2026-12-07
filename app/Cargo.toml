@@ -32,6 +32,10 @@ bytemuck = { version = "1", features = ["derive"] }
 thread-priority = "3"
 futures = "0.3"
 ureq = "3"
+# Soundpad files people add (mp3, m4a/aac, ogg/vorbis, flac, wav) and the bundled sounds.
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "wav", "pcm"] }
+# "Add a sound" file picker.
+rfd = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Media", "Win32_System_LibraryLoader"] }

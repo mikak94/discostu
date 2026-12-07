@@ -18,8 +18,8 @@ use super::dsp::talker::{Talker, TalkerDetector};
 use super::recorder::{self, PeerTick, Recorder};
 use super::dsp::{History, coeff, db, energy};
 use super::resample::Resampler;
-use super::jitter::{JitterBuffer, JitterStats};
-use super::{AudioShared, ProfileEdit, STEREO_BLOCK};
+use super::jitter::{self, JitterBuffer, JitterStats};
+use super::{AudioShared, PadCmd, ProfileEdit, STEREO_BLOCK};
 use crate::clock;
 use crate::protocol::{self, BLOCK, PeerId, SAMPLE_RATE};
 
@@ -72,6 +72,7 @@ struct PeerDsp {
     talker: TalkerDetector,
     gain: f32,
     stream_gain: f32,
+    pad_gain: f32,
     /// Their screen-share audio, time-stretched to hold its buffer steady.
     stream_rs: Resampler,
     stream_fifo: Vec<f32>,
@@ -90,6 +91,7 @@ impl PeerDsp {
             talker: TalkerDetector::new(),
             gain: 0.0,
             stream_gain: 0.0,
+            pad_gain: 0.0,
             stream_rs: Resampler::with_channels(SAMPLE_RATE, SAMPLE_RATE, 2),
             stream_fifo: Vec::with_capacity(STEREO_BLOCK * 2),
             stream_corr: 0.0,
@@ -164,6 +166,13 @@ pub struct Mixer {
     last_mix: Block,
     peers: HashMap<PeerId, PeerDsp>,
     cues: CuePlayer,
+    /// Our soundpad: the sound going out and how far it got.
+    pad: Option<(Arc<Vec<f32>>, usize)>,
+    /// Cut it short: fade the next block out, then start `pad_next` if any.
+    pad_fading: bool,
+    pad_next: Option<Arc<Vec<f32>>>,
+    pad_seq: u32,
+    pad_packet: Vec<u8>,
     seq: u32,
     packet: Vec<u8>,
     clock_start: Instant,
@@ -212,6 +221,11 @@ impl Mixer {
             last_mix: [0.0; BLOCK],
             peers: HashMap::new(),
             cues: CuePlayer::new(),
+            pad: None,
+            pad_fading: false,
+            pad_next: None,
+            pad_seq: 0,
+            pad_packet: Vec::with_capacity(protocol::MAX_DATAGRAM),
             seq: 0,
             packet: Vec::with_capacity(protocol::MAX_DATAGRAM),
             clock_start: Instant::now(),
@@ -332,6 +346,37 @@ impl Mixer {
         }
         self.profile_dirty = false;
         self.last_save = Instant::now();
+    }
+
+    /// The next block of our soundpad sound, if one is playing. A new sound
+    /// or a stop cuts the current one with a one-block fade (no click).
+    fn next_pad_block(&mut self) -> Option<[f32; STEREO_BLOCK]> {
+        match self.shared.take_pad_cmd() {
+            Some(PadCmd::Play(sound)) if self.pad.is_some() => {
+                self.pad_fading = true;
+                self.pad_next = Some(sound);
+            }
+            Some(PadCmd::Play(sound)) => self.pad = Some((sound, 0)),
+            Some(PadCmd::Stop) => {
+                self.pad_fading = self.pad.is_some();
+                self.pad_next = None;
+            }
+            None => {}
+        }
+        let (sound, pos) = self.pad.as_mut()?;
+        let mut block = [0f32; STEREO_BLOCK];
+        let n = STEREO_BLOCK.min(sound.len().saturating_sub(*pos));
+        block[..n].copy_from_slice(&sound[*pos..*pos + n]);
+        *pos += STEREO_BLOCK;
+        if self.pad_fading {
+            jitter::ramp(&mut block, 1.0, 0.0, 2);
+            self.pad_fading = false;
+            self.pad = self.pad_next.take().map(|s| (s, 0));
+        } else if *pos >= sound.len() {
+            self.pad = None;
+        }
+        self.shared.pad_playing.store(self.pad.is_some(), Ordering::Relaxed);
+        Some(block)
     }
 
     fn tick(&mut self, mic: &mut Block) {
@@ -464,10 +509,17 @@ impl Mixer {
         protocol::write_audio(&mut self.packet, sh.me, self.seq, clock::now_us(), flags, out);
         let sent: Block = if silent { [0.0; BLOCK] } else { *mic };
         self.seq = self.seq.wrapping_add(1);
+        // Our soundpad goes out even while muted: pressing a pad is deliberate.
+        let pad = self.next_pad_block();
+        if let Some(b) = &pad {
+            protocol::write_pad(&mut self.pad_packet, sh.me, self.pad_seq, b);
+            self.pad_seq = self.pad_seq.wrapping_add(1);
+        }
 
         // 5. Receive and mix (stereo).
         let mut mix = [0f32; STEREO_BLOCK];
         let stream_volume = sh.stream_volume.load();
+        let pad_volume = sh.pad_volume.load();
         let mic_power = energy(&reference) / BLOCK as f32;
         let (mut roommate_talking, mut we_talk, mut learn_ok) = (false, false, true);
         let (mut rec_stream, mut rec_stream_set) = ([0f32; BLOCK], false);
@@ -479,6 +531,9 @@ impl Mixer {
                 // here (their screen-share audio below still plays if we watch).
                 let in_channel = peer.in_channel();
                 if in_channel && !peer.link.send(&self.packet) {
+                    sh.counters.send_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                if in_channel && pad.is_some() && !peer.link.send(&self.pad_packet) {
                     sh.counters.send_errors.fetch_add(1, Ordering::Relaxed);
                 }
                 let pd = self.peers.entry(peer.id).or_insert_with(PeerDsp::new);
@@ -591,6 +646,26 @@ impl Mixer {
                         mix[2 * f + 1] += frame[1] * g;
                     }
                 }
+
+                // Their soundpad: our soundpad volume, and theirs as a person.
+                let pad_on = in_channel && peer.pad_active();
+                if pad_on || pd.pad_gain > 1e-4 {
+                    let pblk = peer.pad.lock().pop();
+                    let target = if pad_on { pad_volume * peer.volume.load() } else { 0.0 };
+                    let start = pd.pad_gain;
+                    pd.pad_gain += coeff(8.0) * (target - pd.pad_gain);
+                    for (f, frame) in pblk.chunks_exact(2).enumerate() {
+                        let g = start + (pd.pad_gain - start) * (f as f32 + 1.0) / n;
+                        mix[2 * f] += frame[0] * g;
+                        mix[2 * f + 1] += frame[1] * g;
+                    }
+                }
+            }
+        }
+        // Our own soundpad, as the others hear it.
+        if let Some(b) = &pad {
+            for (m, s) in mix.iter_mut().zip(b) {
+                *m += s * pad_volume;
             }
         }
 
@@ -606,9 +681,9 @@ impl Mixer {
         self.roommate_talking = self.roommate_hold > 0;
         self.learn_ok = learn_ok;
 
-        // 6. Enter/leave sounds, soft limiter, then playback. The sounds are
-        //    part of the AEC reference like everything else we play.
-        if let Some(cue) = Cue::from_u8(sh.cue.swap(0, Ordering::Relaxed)) {
+        // 6. Notification sounds, soft limiter, then playback. The sounds
+        //    are part of the AEC reference like everything else we play.
+        for cue in Cue::from_bits(sh.cues.swap(0, Ordering::Relaxed)) {
             self.cues.play(cue);
         }
         self.cues.mix(&mut mix);

@@ -1,9 +1,8 @@
 # discostu
 
 Peer-to-peer voice chat and screen sharing for Windows, in Rust, with an
-[Iced](https://iced.rs) UI. Peers on a LAN find each other by UDP broadcast;
-friends elsewhere meet through a small broker. Either way, voice and video go
-directly between the two machines, encrypted, never through a server.
+[Iced](https://iced.rs) UI. Friends meet through a small broker; voice and
+video go directly between the two machines, encrypted, never through a server.
 
 ```
 app/       the Windows app (cargo run --release)
@@ -34,57 +33,97 @@ Everything runs over **QUIC** (quinn) on one UDP port (47802):
   run (`identity.bin` in the config folder); its SHA-256 fingerprint is the
   peer id, so ids can't be faked.
 
-**Groups.** A friends group is a random code (`XXXX-XXXX-XXXX-XXXX`, 80 bits)
-made in Settings → Internet and sent to friends. Peers prove they know it with
-an HMAC over the TLS session's exported keying material, which ties the proof
-to that one connection: nobody can replay it or sit in the middle, the broker
-included. Without a code you're in the open LAN group, which works like
-before: everyone on the network.
+**Groups.** A friends group has a name and a random code
+(`XXXX-XXXX-XXXX-XXXX`, 80 bits). Make one with **+** at the bottom of the
+group rail (the strip on the far left), give it a name, and send the code to
+friends; they paste it in the same place. You can be in several groups and
+switch between them in the rail; you're connected to one at a time.
 
-**Finding each other:**
+Peers prove they know the code with an HMAC over the TLS session's exported
+keying material, which ties the proof to that one connection: nobody can
+replay it or sit in the middle, the broker included. The broker keeps each
+group's name: the creator's app sends it with its first connection, and it
+sticks. Groups made before names existed show as "Group XXXX" (the start of
+their code).
 
-1. **LAN**: broadcast beacons on port 47800 carry a group tag; peers with the
-   same group dial each other.
-2. **Internet**: the app keeps a QUIC connection to the broker from the same
-   UDP socket. The broker tells every group member the others' addresses:
-   the public address it sees each at, their LAN addresses (for friends
-   behind the same router), global IPv6 addresses, and a router port mapping
-   if one exists.
-3. Both sides then dial every address at once. Each side's outgoing packets
+**Finding each other** (only through the broker; there's no LAN discovery):
+
+1. The app keeps a QUIC connection to the broker from the same UDP socket.
+   The broker tells every group member the others' addresses: the public
+   address it sees each at, their LAN addresses (for friends behind the same
+   router), global IPv6 addresses, and a router port mapping if one exists.
+2. Both sides then dial every address at once. Each side's outgoing packets
    open its own router for the other: **UDP hole punching**. Works for most
    home connections.
-4. **Port mapping**: on start the app asks the router to forward its port
+3. **Port mapping**: on start the app asks the router to forward its port
    (UPnP, then PCP/NAT-PMP). That makes it reachable even when the other side
    is behind a strict NAT. The mapping is renewed while the app runs and
    removed on exit. Behind carrier-grade NAT it can't help, and the app says so.
-5. If both sides are behind strict NATs with no mapping, they can't connect:
+4. If both sides are behind strict NATs with no mapping, they can't connect:
    the broker never relays. The sidebar lists them as "connecting…".
-
-`manual_peers` (Settings → Network) still dials `host[:port]` directly.
 
 ## Channels
 
-Everyone starts in the **Lobby**. Channels belong to the group and are kept
-by the broker (on disk, so they survive restarts):
+You start out in no channel: no voice goes in or out until you click one.
+**Disconnect** (the red button in the dock or the "Voice connected" panel)
+leaves it again. Friends who are online but not in a channel are listed
+under **Online**. Channels belong to the group and are kept by the broker (on
+disk, so they survive restarts):
 
 - A channel lasts until its creator deletes it, online or not: someone's PC
   going to sleep doesn't empty a channel everyone else is talking in.
-- Only the creator can delete it; anyone in it then drops back to the Lobby.
+- Only the creator can delete it; anyone in it is then disconnected.
 - You only hear and send voice to people in your channel. Audio flows directly
   between members, so channels add no latency.
 
-Channels need a group and a broker connection.
+## Sounds
+
+Only you hear these, and only for your own channel:
+
+| When | File (`app/assets/sounds/`) |
+|---|---|
+| Someone joins / leaves your channel | `enters.wav` / `leaves.wav` |
+| You join a channel / disconnect / move to another channel | `events/you_joined_channel.wav` / `events/you_left_channel.wav` / `events/you_switched_channel.wav` |
+| Someone in your channel (or you) starts / stops sharing a screen | `events/stream_started.wav` / `events/stream_ended.wav` |
+| Someone starts / stops watching your share (only you, the sharer, hear it) | `events/viewer_joined.wav` / `events/viewer_left.wav` |
+
+Coming or going while sharing plays only the join/leave sound. The files in
+`events/` and `soundpad/` are synthesized placeholders: replace them with real
+recordings under the same names (16-bit WAV, any rate, mono or stereo).
+
+## Soundpad
+
+The speaker button in the dock (while in a channel) opens the soundpad.
+Pressing a pad plays it to everyone in your channel, and to you. It's sent
+as its own stereo stream (`Pad` datagrams, only while a sound plays), so
+everyone controls how loud everyone's sounds are with the soundpad volume
+slider, scaled by each person's own volume. Pressing another pad cuts off the
+one playing; pads go out even while you're muted.
+
+- Built-in pads (`assets/sounds/soundpad/`): airhorn, rimshot, applause,
+  sad trombone, drumroll, crickets, ta-da.
+- **+ Add sound** takes mp3, m4a/aac, ogg/vorbis, flac or wav files up to 10
+  seconds. They're copied to `<config dir>/soundpad/<group code>/` and listed
+  in `config.json` under that group: each group has its own, and they never
+  leave your computer (the others hear them through the stream). The pencil
+  renames or removes them.
+- Every sound plays at **-16 LUFS** (ITU-R BS.1770 integrated loudness,
+  K-weighted and gated). An added sound is measured once, when added, and its
+  gain is saved with it; built-in ones are measured when first played. Gain is
+  capped at ±24 dB and never pushes peaks more than 6 dB past full scale (the
+  soft limiter rounds them off); beyond that it plays a little quieter.
 
 ## Broker
 
 `broker/` is a small tokio + quinn server: presence, address exchange, and
-channels per group, nothing else. It never sees group codes (only a hash),
+each group's name and channels, nothing else. It never sees group codes (only a hash),
 never relays media, and can't impersonate peers. Its own certificate is
-self-signed; apps pin its fingerprint on first connect (Settings → Internet
+self-signed; apps pin its fingerprint on first connect (Settings → Connection
 has "Trust new key" for when you redeploy with a new identity).
 
 Configuration: `BROKER_BIND` (default `0.0.0.0:47900`), `BROKER_DATA`
-(identity key and `channels.json`, default `./broker-data`).
+(identity key and `groups.json`, default `./broker-data`; a `channels.json`
+from older brokers is read once and carried over).
 
 ```
 cargo run -p discostu-broker                      # locally
@@ -96,7 +135,7 @@ by `.github/workflows/broker.yml` (needs the `FLY_API_TOKEN` repository
 secret: `fly tokens create deploy -a discostu-broker`).
 
 On Fly.io, UDP needs a dedicated IPv4 (`fly ips allocate-v4`) and binds
-`fly-global-services`; the identity and channels live on a volume
+`fly-global-services`; the identity and groups live on a volume
 (`fly volumes create broker_data -s 1`). The app's default broker is
 `discostu-broker.fly.dev`.
 
@@ -156,22 +195,25 @@ If no hardware encoder exists, screen shares fall back to a lossless tile codec.
 
 ## Testing on one machine
 
-Set `DISCOSTU_ISOLATED=1` on test instances: they skip LAN discovery and
-router port mapping (`DISCOSTU_UPNP=1` turns mapping back on), so they never
-join anyone's real session. Give each its own `DISCOSTU_PROFILE` and a group
-code nobody else uses. ASIO drivers allow one client at a time, so give the
-second instance WASAPI:
+Set `DISCOSTU_ISOLATED=1` on test instances: they skip router port mapping
+(`DISCOSTU_UPNP=1` turns it back on). Give each its own `DISCOSTU_PROFILE`
+and a group code nobody else uses. ASIO drivers allow one client at a time,
+so give the second instance WASAPI:
 
 ```
 cargo run -p discostu-broker                       # BROKER_BIND=127.0.0.1:47900
 DISCOSTU_PROFILE=a discostu --headless --broker 127.0.0.1 --group TEST-TEST-TEST-TEST --create-channel jam --share
-DISCOSTU_PROFILE=b discostu --headless --broker 127.0.0.1 --group TEST-TEST-TEST-TEST --join-any --watch
+DISCOSTU_PROFILE=b discostu --headless --broker 127.0.0.1 --group TEST-TEST-TEST-TEST --join-any --watch --leave-after 20
+discostu --headless --broker 127.0.0.1 --new-group "Jam crew"   # prints the new code
 discostu --headless --share-window "visual studio code"
+DISCOSTU_PROFILE=a discostu --headless --add-pad boing.mp3          # adds it to the group's soundpad
+DISCOSTU_PROFILE=a discostu --headless --join-any --pad builtin:airhorn --pad-at 5
 discostu --audio-devices                           # periods, formats, ASIO drivers
 ```
 
-Peers only talk to the same protocol version (currently 3, part of the QUIC
-ALPN), so update every machine together.
+Peers only talk to the same protocol version (currently 4, part of the QUIC
+ALPN), and apps to the same broker protocol (`discostu-broker/2`), so update
+every machine and the broker together.
 
 `cargo test --workspace` covers the DSP, the resampler, the jitter buffer,
 the codec, the wire formats and the group proofs.

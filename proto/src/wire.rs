@@ -1,8 +1,7 @@
 //! Peer-to-peer wire formats.
 //!
-//! Everything between peers runs over QUIC on one UDP port (see [`crate::tls`]):
-//! - Discovery: postcard-encoded [`Beacon`] broadcast on the LAN (plain UDP,
-//!   only a hint: the QUIC handshake proves who is who).
+//! Everything between peers runs over QUIC on one UDP port (see [`crate::tls`]);
+//! peers find each other only through the broker ([`crate::broker`]).
 //! - Streams: `u32 LE length` + payload frames. The first frame each way is a
 //!   [`Hello`], then control streams carry [`Ctrl`] messages and screen
 //!   streams carry `screen::codec` frames.
@@ -15,26 +14,14 @@ use serde::{Deserialize, Serialize};
 
 pub type PeerId = u64;
 
-pub const MAGIC: [u8; 4] = *b"DSTU";
 /// Bumped on incompatible changes; also part of the QUIC ALPN.
-pub const VERSION: u16 = 3;
-pub const DISCOVERY_PORT: u16 = 47800;
+/// 4: `PeerStatus::channel == None` means "not in voice" (there's no lobby).
+pub const VERSION: u16 = 4;
 pub const DEFAULT_PORT: u16 = 47802;
 
 /// Audio is 48 kHz mono, sent in 2.5 ms blocks.
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const BLOCK: usize = 120;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Beacon {
-    pub magic: [u8; 4],
-    pub version: u16,
-    pub id: PeerId,
-    pub name: String,
-    pub port: u16,
-    /// [`crate::identity::Group::tag`]: only peers in the same group dial.
-    pub group: u64,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamKind {
@@ -62,15 +49,16 @@ pub struct ShareInfo {
 pub type ChannelId = u64;
 
 /// A voice channel. The broker keeps them per group until their creator
-/// deletes them, whether or not the creator is online. Membership is each peer's [`PeerStatus::channel`];
-/// audio stays peer-to-peer.
+/// deletes them, whether or not the creator is online. Membership is each
+/// peer's [`PeerStatus::channel`]; audio stays peer-to-peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: ChannelId,
     pub name: String,
 }
 
-/// Where a peer is. `None` in [`PeerStatus::channel`] is the lobby.
+/// Which channel a peer is in. `None` in [`PeerStatus::channel`]: none, so
+/// they send and hear no voice at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelRef {
     pub owner: PeerId,
@@ -150,6 +138,7 @@ pub fn read_frame(r: &mut impl Read, buf: &mut Vec<u8>, max_len: usize) -> io::R
 //   (`sender` is informational: receivers use the connection's identity)
 //   Audio: seq u32 | capture_us u64 | flags u8 | count u16 | i16 samples
 //   Stream: same as Audio, interleaved stereo samples
+//   Pad:    same as Stream (soundpad sounds, sent only while one plays)
 //   Ping:  t0 u64
 //   Pong:  t0 u64 | t_remote u64
 // ---------------------------------------------------------------------------
@@ -159,6 +148,7 @@ const KIND_AUDIO: u8 = 1;
 const KIND_PING: u8 = 2;
 const KIND_PONG: u8 = 3;
 const KIND_STREAM: u8 = 4;
+const KIND_PAD: u8 = 5;
 const HEADER: usize = 10;
 
 pub const AUDIO_FLAG_VOICE: u8 = 1;
@@ -175,6 +165,12 @@ pub enum Datagram<'a> {
     },
     /// Screen-share audio, interleaved stereo.
     Stream {
+        sender: PeerId,
+        seq: u32,
+        samples: &'a [u8],
+    },
+    /// Soundpad sound, interleaved stereo.
+    Pad {
         sender: PeerId,
         seq: u32,
         samples: &'a [u8],
@@ -204,11 +200,15 @@ impl<'a> Datagram<'a> {
                 let samples = body.get(15..15 + count * 2)?;
                 Some(Datagram::Audio { sender, seq, flags, samples })
             }
-            KIND_STREAM if body.len() >= 15 => {
+            KIND_STREAM | KIND_PAD if body.len() >= 15 => {
                 let seq = u32::from_le_bytes(body[0..4].try_into().ok()?);
                 let count = u16::from_le_bytes(body[13..15].try_into().ok()?) as usize;
                 let samples = body.get(15..15 + count * 2)?;
-                Some(Datagram::Stream { sender, seq, samples })
+                Some(if b[1] == KIND_PAD {
+                    Datagram::Pad { sender, seq, samples }
+                } else {
+                    Datagram::Stream { sender, seq, samples }
+                })
             }
             KIND_PING if body.len() >= 8 => Some(Datagram::Ping {
                 t0: u64::from_le_bytes(body[0..8].try_into().ok()?),
@@ -255,6 +255,12 @@ pub fn write_stream(out: &mut Vec<u8>, sender: PeerId, seq: u32, samples: &[f32]
     out[1] = KIND_STREAM;
 }
 
+/// Same layout as audio, different kind; `samples` is interleaved stereo.
+pub fn write_pad(out: &mut Vec<u8>, sender: PeerId, seq: u32, samples: &[f32]) {
+    write_audio(out, sender, seq, 0, 0, samples);
+    out[1] = KIND_PAD;
+}
+
 pub fn write_ping(out: &mut Vec<u8>, sender: PeerId, t0: u64) {
     header(out, KIND_PING, sender);
     out.extend_from_slice(&t0.to_le_bytes());
@@ -294,6 +300,17 @@ mod tests {
         for (a, b) in out.iter().zip(&samples) {
             assert!((a - b).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn pad_and_stream_stay_apart() {
+        let samples = [0.25f32; BLOCK * 2];
+        let mut buf = Vec::new();
+        write_pad(&mut buf, 1, 9, &samples);
+        assert!(buf.len() <= MAX_DATAGRAM);
+        assert!(matches!(Datagram::parse(&buf), Some(Datagram::Pad { seq: 9, samples, .. }) if samples.len() == BLOCK * 4));
+        write_stream(&mut buf, 1, 9, &samples);
+        assert!(matches!(Datagram::parse(&buf), Some(Datagram::Stream { .. })));
     }
 
     #[test]

@@ -22,7 +22,8 @@ use crate::wire::{PeerId, VERSION};
 
 /// The server name clients ask for; certificates aren't checked against it.
 pub const SERVER_NAME: &str = "discostu";
-pub const BROKER_ALPN: &[u8] = b"discostu-broker/1";
+/// 2: groups have names.
+pub const BROKER_ALPN: &[u8] = b"discostu-broker/2";
 pub const DEFAULT_BROKER_PORT: u16 = 47900;
 
 /// Peer ALPN carries the protocol version: mismatched builds fail the

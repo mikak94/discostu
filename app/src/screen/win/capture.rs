@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::core::{IInspectable, Interface, Result};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::core::{IInspectable, Interface, Result};
 
 use super::d3d::{D3d, SendCell};
 
@@ -33,6 +33,11 @@ pub enum Target {
 pub struct Wgc {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
+    /// Kept alive for as long as we capture: once the item is released its
+    /// `Closed` event never fires, which is why closing a shared window
+    /// used to go unnoticed.
+    _item: GraphicsCaptureItem,
+    /// Set when the captured window or monitor goes away.
     pub closed: Arc<AtomicBool>,
 }
 
@@ -53,13 +58,12 @@ pub fn item_for(target: Target) -> Result<GraphicsCaptureItem> {
     }
 }
 
-pub fn check_target_alive(target: Target) -> bool {
+/// Whether the shared window still exists (monitors only go away through
+/// the item's `Closed` event). A cheap backstop for that event.
+pub fn target_alive(target: Target) -> bool {
     match target {
         Target::Monitor(_) => true,
-        Target::Window(id) => {
-            let target_hwnd = HWND(id as _);
-            unsafe { IsWindow(Some(target_hwnd)).as_bool() }
-        },
+        Target::Window(h) => unsafe { IsWindow(Some(HWND(h as _))).as_bool() },
     }
 }
 
@@ -84,29 +88,10 @@ impl Wgc {
 
         let closed = Arc::new(AtomicBool::new(false));
         let c = closed.clone();
-        // this does not work for some reason
-        // item.Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-        //     c.store(true, Ordering::Relaxed);
-        //     Ok(())
-        // }))?;
-
-        std::thread::spawn({
-            move || {
-                loop {
-                    if !check_target_alive(target) {
-                        c.store(true, Ordering::Relaxed);
-                        println!("Target window was closed by user or crashed.");
-                        break;
-                    }
-
-                    if c.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    std::thread::sleep(std::time::Duration::from_millis(1000));
-                }
-            }
-        });
+        item.Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+            c.store(true, Ordering::Relaxed);
+            Ok(())
+        }))?;
 
         let pool_size = std::sync::Mutex::new(size);
         let rt = SendCell(rt);
@@ -139,6 +124,6 @@ impl Wgc {
             },
         ))?;
         session.StartCapture()?;
-        Ok((Self { session, pool, closed }, (size.Width as u32, size.Height as u32)))
+        Ok((Self { session, pool, _item: item, closed }, (size.Width as u32, size.Height as u32)))
     }
 }

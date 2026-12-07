@@ -101,10 +101,69 @@ pub fn avatar_color(id: u64) -> Color {
     AVATAR_COLORS[(id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize]
 }
 
+/// A steady colour for a group, from its code.
+pub fn group_color(code: &str) -> Color {
+    avatar_color(code.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
+}
+
+/// `a` → `b` as `t` goes 0 → 1.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
 // --- containers -------------------------------------------------------------
 
 pub fn app(_: &Theme) -> container::Style {
     container::Style { background: Some(BG.into()), text_color: Some(TEXT), ..Default::default() }
+}
+
+/// The strip of groups on the far left.
+pub fn rail(_: &Theme) -> container::Style {
+    container::Style { background: Some(BG.into()), ..Default::default() }
+}
+
+/// The marker next to the active group in the rail.
+pub fn rail_marker(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(TEXT.into()),
+        border: Border { radius: Radius::default().top_right(3.0).bottom_right(3.0), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// A group in the rail: round until hovered or chosen, then a rounded square.
+pub fn group_button(active: bool, color: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, fg) = if active || hovered { (color, BG) } else { (RAISED, TEXT) };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border { radius: if active || hovered { 15.0 } else { 23.0 }.into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+}
+
+/// "Add a group" in the rail.
+pub fn group_add(_: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if hovered { alpha(GREEN, 0.2) } else { RAISED })),
+        text_color: GREEN,
+        border: Border { radius: if hovered { 15.0 } else { 23.0 }.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// The "voice connected" panel above our card.
+pub fn voice_panel(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(alpha(GREEN, 0.07).into()),
+        border: Border { color: alpha(GREEN, 0.25), width: 1.0, radius: 14.0.into() },
+        ..Default::default()
+    }
 }
 
 pub fn sidebar(_: &Theme) -> container::Style {
@@ -123,18 +182,16 @@ pub fn card(_: &Theme) -> container::Style {
     }
 }
 
-pub fn tile(speaking: bool) -> impl Fn(&Theme) -> container::Style {
+/// A participant tile. `glow` (0..1) fades the speaking highlight in and
+/// out; `pulse` (0..1) makes it breathe while they talk.
+pub fn tile(glow: f32, pulse: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(SURFACE.into()),
-        border: Border {
-            color: if speaking { alpha(GREEN, 0.9) } else { BORDER },
-            width: if speaking { 2.0 } else { 1.0 },
-            radius: 20.0.into(),
-        },
-        shadow: if speaking {
-            Shadow { color: alpha(GREEN, 0.25), offset: Vector::ZERO, blur_radius: 24.0 }
-        } else {
-            Shadow::default()
+        border: Border { color: mix(BORDER, alpha(GREEN, 0.9), glow), width: 1.0 + glow, radius: 20.0.into() },
+        shadow: Shadow {
+            color: alpha(GREEN, (0.18 + 0.14 * pulse) * glow),
+            offset: Vector::ZERO,
+            blur_radius: (16.0 + 14.0 * pulse) * glow,
         },
         ..Default::default()
     }
@@ -178,18 +235,21 @@ pub fn modal(_: &Theme) -> container::Style {
     }
 }
 
-pub fn avatar(bg: Color, ring: Option<Color>, size: f32) -> impl Fn(&Theme) -> container::Style {
+/// A round avatar. `glow` (0..1) fades the speaking ring in and out;
+/// `pulse` (0..1) makes its halo breathe while they talk.
+pub fn avatar(bg: Color, glow: f32, pulse: f32, size: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(bg.into()),
         text_color: Some(BG),
         border: Border {
-            color: ring.unwrap_or(Color::TRANSPARENT),
-            width: if ring.is_some() { 2.5 } else { 0.0 },
+            color: alpha(GREEN, glow),
+            width: (size * 0.075).clamp(2.0, 4.0) * glow,
             radius: (size / 2.0).into(),
         },
-        shadow: match ring {
-            Some(c) => Shadow { color: alpha(c, 0.45), offset: Vector::ZERO, blur_radius: 14.0 },
-            None => Shadow::default(),
+        shadow: Shadow {
+            color: alpha(GREEN, (0.30 + 0.30 * pulse) * glow),
+            offset: Vector::ZERO,
+            blur_radius: size * (0.25 + 0.30 * pulse) * glow,
         },
         ..Default::default()
     }
@@ -250,6 +310,29 @@ pub fn dock_button(tone: Tone) -> impl Fn(&Theme, button::Status) -> button::Sty
             background: Some(Background::Color(bg)),
             text_color: fg,
             border: Border { radius: 999.0.into(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+}
+
+/// A soundpad pad: tinted per sound, lit while it plays.
+pub fn pad(color: Color, playing: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let strength: f32 = match (playing, status) {
+            (true, _) => 0.42,
+            (false, button::Status::Pressed) => 0.34,
+            (false, button::Status::Hovered) => 0.24,
+            (false, button::Status::Disabled) => 0.06,
+            _ => 0.13,
+        };
+        button::Style {
+            background: Some(Background::Color(mix(RAISED, color, strength))),
+            text_color: if matches!(status, button::Status::Disabled) { FAINT } else { TEXT },
+            border: Border {
+                color: alpha(color, if playing { 0.9 } else { 0.28 }),
+                width: 1.0,
+                radius: 12.0.into(),
+            },
             ..Default::default()
         }
     }

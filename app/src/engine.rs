@@ -3,9 +3,17 @@
 //! UI calls are cheap, non-blocking methods; the UI reads state by polling
 //! [`Engine::snapshot`] (high-rate data like levels lives in atomics, so a
 //! snapshot is just a few loads).
+//!
+//! What others know about us ([`PeerStatus`]: name, mute, screen share,
+//! channel) is never sent by hand. [`Engine::local_status`] derives it from
+//! our state and [`Engine::publish`] puts it in a watch channel; every peer
+//! connection and the broker client follow that channel and send whenever it
+//! changes. Actions publish straight away, and a housekeeping tick publishes
+//! too, so a change nobody announced (a shared window closing) still reaches
+//! everyone within a tick.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,13 +21,14 @@ use std::time::{Duration, Instant};
 use discostu_proto::broker::{ChannelEntry, Member, Presence, ToBroker};
 use discostu_proto::identity::{self, Group, Identity};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::audio::jitter::JitterStats;
 use crate::audio::{
     AudioSettings, AudioShared, Cue, DeviceSpec, DeviceStatus, Driver, NetStats, PeerAudio, ProfileEdit, ProfileView,
 };
-use crate::config::Config;
+use crate::config::{Config, SavedGroup};
+use crate::soundpad::{self, PadView};
 use crate::net::{self, Link, portmap::PortMap, quic};
 use crate::protocol::{Channel, ChannelId, ChannelRef, Ctrl, PeerId, PeerStatus, ShareInfo};
 use crate::screen::{Hub, HubStats, Source, VideoSink, VideoStats, Viewer};
@@ -29,16 +38,21 @@ pub const MAX_MIC_GAIN_DB: f32 = 30.0;
 
 /// A channel we created stays listed this long before the broker confirms it.
 const PENDING_CHANNEL: Duration = Duration::from_secs(10);
+/// How often [`Engine::housekeeping`] runs.
+const HOUSEKEEPING: Duration = Duration::from_millis(250);
+/// Longest group or channel name.
+const MAX_NAME: usize = 32;
 
 pub struct Peer {
     pub id: PeerId,
     /// Where their packets come from (LAN, public, or mapped address).
     pub addr: SocketAddr,
     pub status: Mutex<PeerStatus>,
-    /// Their status has arrived: until then `status.channel` says lobby
-    /// whether they're there or not.
+    /// Their status has arrived: until then `status.channel` says "no
+    /// channel" whether they're in one or not.
     heard: AtomicBool,
     pub conn: quinn::Connection,
+    /// One-off messages (our status goes out by itself, see [`Engine::publish`]).
     ctrl: mpsc::UnboundedSender<Ctrl>,
     /// Which side opened this connection (for duplicate resolution).
     pub initiator: PeerId,
@@ -65,16 +79,9 @@ impl Peer {
     }
 }
 
-pub struct Discovered {
-    pub ip: IpAddr,
-    pub port: u16,
-    pub first_seen: Instant,
-    pub last_seen: Instant,
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum BrokerStatus {
-    /// No group code, or no broker configured.
+    /// No group, or no broker configured.
     #[default]
     Off,
     Connecting,
@@ -98,16 +105,18 @@ pub struct Engine {
     pub net: quic::Net,
     pub audio: Arc<AudioShared>,
     cfg: Mutex<Config>,
-    group: RwLock<Group>,
+    /// The group we're in; `None`: no group, so nobody to connect to.
+    group: RwLock<Option<Group>>,
     pub peers: RwLock<HashMap<PeerId, Arc<Peer>>>,
     pub connecting: Mutex<HashSet<PeerId>>,
-    pub discovered: Mutex<HashMap<PeerId, Discovered>>,
+    /// Our status as peers and the broker last got it (see [`Engine::publish`]).
+    status: watch::Sender<PeerStatus>,
     share: Mutex<Option<Hub>>,
     watching: Mutex<Option<(PeerId, Viewer)>>,
     serials: AtomicU64,
     muted: AtomicBool,
     deafened: AtomicBool,
-    /// The channel we're in; `None` = the lobby.
+    /// The voice channel we're in; `None`: none, no voice in or out.
     channel: Mutex<Option<ChannelRef>>,
     /// One-shot message for the UI (e.g. "channel closed").
     notice: Mutex<Option<String>>,
@@ -116,7 +125,7 @@ pub struct Engine {
     /// Messages to the broker while connected.
     pub broker_tx: Mutex<Option<mpsc::UnboundedSender<ToBroker>>>,
     broker_status: Mutex<BrokerStatus>,
-    /// Group members online at the broker (us included).
+    /// Members of our group online at the broker (us included).
     members: Mutex<Vec<Member>>,
     /// The group's open channels, as last heard from the broker (kept while
     /// it's briefly unreachable).
@@ -129,6 +138,22 @@ pub struct Engine {
     /// Our channel and who was in it at the last reroute, to play the
     /// enter/leave sounds when that changes.
     company: Mutex<(Option<ChannelRef>, HashSet<PeerId>)>,
+    /// Screen shares around us at the last look, for their sounds.
+    shares: Mutex<ShareScene>,
+    /// Soundpad sounds decoded so far.
+    pads: soundpad::Cache,
+}
+
+/// What [`Engine::share_cues`] compares against.
+#[derive(Default)]
+struct ShareScene {
+    here: Option<ChannelRef>,
+    /// Peers in our channel, and those of them sharing.
+    present: HashSet<PeerId>,
+    sharing: HashSet<PeerId>,
+    /// We share, and this many people watch.
+    mine: bool,
+    viewers: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,7 +190,19 @@ pub struct PeerView {
     pub stream_net: NetStats,
     /// Their screen-share audio is arriving.
     pub streaming: bool,
+    /// One of their soundpad sounds is playing.
+    pub pad: bool,
     pub channel: Option<ChannelRef>,
+}
+
+/// A group we belong to, for the sidebar.
+#[derive(Debug, Clone)]
+pub struct GroupView {
+    /// Normalized code (what [`Engine::switch_group`] takes).
+    pub code: String,
+    /// The broker's name for it, or a fallback for groups made before names.
+    pub name: String,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,8 +222,10 @@ pub struct WaitingView {
 
 #[derive(Debug, Clone, Default)]
 pub struct InternetView {
-    /// `XXXX-XXXX-…`, empty without a group.
+    /// The active group's code as `XXXX-XXXX-…`, empty without a group.
     pub group_code: String,
+    /// The active group's name, empty without a group.
+    pub group_name: String,
     pub broker: String,
     pub status: BrokerStatus,
     pub portmap: PortMap,
@@ -199,15 +238,16 @@ pub struct InternetView {
 pub struct Snapshot {
     pub me: MeView,
     pub peers: Vec<PeerView>,
-    /// Our channel; `None` = the lobby.
+    /// Our channel; `None`: not in one.
     pub channel: Option<ChannelRef>,
-    /// Every open channel: ours first, then by host.
+    /// Every open channel of the group: ours first, then by host.
     pub channels: Vec<ChannelView>,
+    /// Every group we're in, in sidebar order.
+    pub groups: Vec<GroupView>,
     pub internet: InternetView,
     pub devices: DeviceStatus,
     pub watching: Option<PeerId>,
     pub video: Option<VideoStats>,
-    pub addresses: Vec<String>,
     pub playback_underruns: u64,
     pub send_errors: u64,
     pub echo_cancel: bool,
@@ -217,6 +257,11 @@ pub struct Snapshot {
     pub suppression_amount: f32,
     pub share_audio: bool,
     pub stream_volume: f32,
+    /// The active group's soundpad.
+    pub pads: Vec<PadView>,
+    pub pad_volume: f32,
+    /// One of our soundpad sounds is going out.
+    pub pad_playing: bool,
     /// Top of the per-person volume sliders.
     pub max_volume: f32,
     pub mic_gain_db: f32,
@@ -257,6 +302,7 @@ impl Engine {
             AudioSettings {
                 spec: device_spec(&cfg),
                 stream_volume: cfg.stream_volume,
+                pad_volume: cfg.soundpad_volume,
                 mic_gain_db: cfg.mic_gain_db,
                 profile_learning: cfg.profile_learning,
                 gate_threshold: cfg.gate_threshold,
@@ -268,7 +314,8 @@ impl Engine {
                 profile_path: Config::dir().join(profile_file("voice-profile", "json")),
             },
         );
-        let group = Group::from_code(&cfg.group_code);
+        let group = cfg.active_group.as_deref().map(Group::from_code);
+        let status = PeerStatus { name: cfg.name.clone(), ..Default::default() };
         let engine = Arc::new(Self {
             me: identity.id,
             net,
@@ -277,7 +324,7 @@ impl Engine {
             group: RwLock::new(group),
             peers: RwLock::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
-            discovered: Mutex::new(HashMap::new()),
+            status: watch::Sender::new(status),
             share: Mutex::new(None),
             watching: Mutex::new(None),
             serials: AtomicU64::new(1),
@@ -294,14 +341,32 @@ impl Engine {
             portmap: Mutex::new(PortMap::Trying),
             last_presence: Mutex::new(None),
             company: Mutex::new((None, HashSet::new())),
+            shares: Mutex::new(ShareScene::default()),
+            pads: soundpad::Cache::default(),
         });
         quic::spawn_accept(engine.clone());
         net::media::spawn_pinger(engine.clone());
-        net::discovery::spawn(engine.clone());
         net::broker::spawn(engine.clone());
         net::portmap::spawn(engine.clone());
+        let weak = Arc::downgrade(&engine);
+        net::rt().spawn(async move {
+            let mut tick = tokio::time::interval(HOUSEKEEPING);
+            loop {
+                tick.tick().await;
+                let Some(engine) = weak.upgrade() else { break };
+                engine.housekeeping();
+            }
+        });
         *RUNNING.lock() = Some(Arc::downgrade(&engine));
         Ok(engine)
+    }
+
+    /// Catches what changes without anyone calling us: a share whose window
+    /// closed, someone starting or stopping to watch ours, and through
+    /// [`Self::publish`], any status nobody published.
+    fn housekeeping(&self) {
+        self.reap_share();
+        self.publish();
     }
 
     /// Leaves cleanly: tells peers, removes the router port mapping.
@@ -317,14 +382,11 @@ impl Engine {
         self.cfg.lock().name.clone()
     }
 
-    pub fn group(&self) -> Group {
+    pub fn group(&self) -> Option<Group> {
         self.group.read().clone()
     }
 
-    pub fn manual_peers(&self) -> Vec<String> {
-        self.cfg.lock().manual_peers.clone()
-    }
-
+    /// What peers and the broker should know about us, from our state.
     pub fn local_status(&self) -> PeerStatus {
         PeerStatus {
             name: self.name(),
@@ -335,14 +397,65 @@ impl Engine {
         }
     }
 
-    fn broadcast_status(&self) {
-        let ls = self.local_status();
-        println!("local status {:?}", &ls);
-        let msg = Ctrl::Status(ls);
-        for p in self.peers.read().values() {
-            p.send(&msg);
+    /// Makes our current status the one peers and the broker get. Cheap and
+    /// idempotent: nothing is sent unless something changed.
+    pub fn publish(&self) {
+        let now = self.local_status();
+        self.status.send_if_modified(|last| {
+            let changed = *last != now;
+            if changed {
+                *last = now;
+            }
+            changed
+        });
+        self.share_cues();
+    }
+
+    /// Plays the screen-share sounds for what changed since the last look:
+    /// someone in our channel (or we, anywhere) starting or ending a share,
+    /// and people starting or stopping to watch ours. Coming or going while
+    /// sharing gets the enter/leave sound only.
+    fn share_cues(&self) {
+        let here = *self.channel.lock();
+        let hub = self.share_hub();
+        let mine = hub.is_some();
+        let viewers = hub.map_or(0, |h| h.stats().viewers);
+        let (mut present, mut sharing) = (HashSet::new(), HashSet::new());
+        if here.is_some() {
+            for p in self.peers.read().values() {
+                let st = p.status.lock();
+                if st.channel == here && p.heard.load(Ordering::Relaxed) {
+                    present.insert(p.id);
+                    if st.sharing.is_some() {
+                        sharing.insert(p.id);
+                    }
+                }
+            }
         }
-        self.send_presence();
+        let mut last = self.shares.lock();
+        let (mut started, mut ended) = (mine && !last.mine, !mine && last.mine);
+        if last.here == here {
+            started |= sharing.iter().any(|id| last.present.contains(id) && !last.sharing.contains(id));
+            ended |= last.sharing.iter().any(|id| present.contains(id) && !sharing.contains(id));
+        }
+        if started {
+            self.audio.play_cue(Cue::StreamStarted);
+        }
+        if ended {
+            self.audio.play_cue(Cue::StreamEnded);
+        }
+        if mine && last.mine && viewers != last.viewers {
+            self.audio.play_cue(if viewers > last.viewers { Cue::ViewerJoined } else { Cue::ViewerLeft });
+        }
+        *last = ShareScene { here, present, sharing, mine, viewers };
+    }
+
+    /// Our status, now and whenever it changes. The current one counts as
+    /// unseen, so a new connection sends it first thing.
+    pub fn status_updates(&self) -> watch::Receiver<PeerStatus> {
+        let mut rx = self.status.subscribe();
+        rx.mark_changed();
+        rx
     }
 
     pub fn share_hub(&self) -> Option<Hub> {
@@ -399,7 +512,6 @@ impl Engine {
         peers.insert(id, peer.clone());
         drop(peers);
         self.connecting.lock().remove(&id);
-        peer.send(&Ctrl::Status(self.local_status()));
         self.reroute();
         Some(peer)
     }
@@ -437,12 +549,17 @@ impl Engine {
 
     // --- broker (called from net::broker) ------------------------------------
 
-    /// The group and broker to connect to; `None` without a group code or
-    /// with the broker turned off.
+    /// The group and broker to connect to; `None` without a group or with
+    /// the broker turned off.
     pub fn broker_target(&self) -> Option<(Group, String)> {
-        let group = self.group();
+        let group = self.group()?;
         let broker = self.cfg.lock().broker.trim().to_string();
-        (!group.is_open() && !broker.is_empty()).then_some((group, broker))
+        (!broker.is_empty()).then_some((group, broker))
+    }
+
+    /// The name we know `group` by, to name it at the broker if it has none.
+    pub fn group_name(&self, group: &Group) -> Option<String> {
+        self.cfg.lock().groups.iter().find(|g| g.code == group.code).and_then(|g| g.name.clone())
     }
 
     pub fn broker_pin(&self, broker: &str) -> Option<String> {
@@ -459,7 +576,20 @@ impl Engine {
         *self.broker_status.lock() = status;
     }
 
-    pub fn on_broker_state(&self, members: Vec<Member>, channels: Vec<ChannelEntry>) {
+    /// `group`: the one this session is for (we may have switched since).
+    pub fn on_broker_state(&self, group: &Group, name: Option<String>, members: Vec<Member>, channels: Vec<ChannelEntry>) {
+        if self.group().is_none_or(|g| g.code != group.code) {
+            return;
+        }
+        if let Some(name) = name {
+            let mut cfg = self.cfg.lock();
+            if let Some(g) = cfg.groups.iter_mut().find(|g| g.code == group.code)
+                && g.name.as_deref() != Some(&name)
+            {
+                g.name = Some(name);
+                cfg.save();
+            }
+        }
         self.pending_channels.lock().retain(|(c, at)| {
             at.elapsed() < PENDING_CHANNEL && !channels.iter().any(|e| e.owner == self.me && e.channel.id == c.id)
         });
@@ -516,8 +646,9 @@ impl Engine {
         *self.last_presence.lock() = Some(presence);
     }
 
-    /// Re-announces us if our addresses changed (a new DHCP lease, Windows
-    /// rotating its temporary IPv6 addresses, a network switch).
+    /// Tells the broker about us if anything it knows changed: our name or
+    /// channel (on every status change), or our addresses (a new DHCP lease,
+    /// Windows rotating its temporary IPv6 addresses, a network switch).
     pub fn refresh_presence(&self) {
         if self.last_presence.lock().as_ref() != Some(&self.presence()) {
             self.send_presence();
@@ -542,25 +673,25 @@ impl Engine {
             changed
         };
         if changed {
-            self.send_presence();
+            self.refresh_presence();
         }
     }
 
     // --- UI actions ---------------------------------------------------------
 
-    /// Joins the friends group with this code (empty: LAN only, no group).
+    /// Makes `code` (one of our groups) the active group; `None`: no group.
     /// Drops current connections: they belong to the old group.
-    pub fn set_group_code(&self, code: &str) {
-        let group = Group::from_code(code);
+    pub fn switch_group(&self, code: Option<&str>) {
+        let code = code.map(identity::normalize);
         {
             let mut cfg = self.cfg.lock();
-            if cfg.group_code == group.code {
+            if cfg.active_group == code || code.as_ref().is_some_and(|c| !cfg.groups.iter().any(|g| &g.code == c)) {
                 return;
             }
-            cfg.group_code = group.code.clone();
+            cfg.active_group = code.clone();
             cfg.save();
         }
-        *self.group.write() = group;
+        *self.group.write() = code.as_deref().map(Group::from_code);
         *self.channel.lock() = None;
         self.channels.lock().clear();
         self.pending_channels.lock().clear();
@@ -568,14 +699,59 @@ impl Engine {
         for p in self.peers.read().values() {
             p.close();
         }
+        self.reroute();
+        self.publish();
         self.broker_changed.notify_one();
     }
 
-    /// Starts a new group with a fresh code and returns it.
-    pub fn new_group(&self) -> String {
-        let code = identity::new_code();
-        self.set_group_code(&code);
-        code
+    /// Adds the group with this code (a friend sent it) and switches to it.
+    pub fn join_group(&self, code: &str) -> Result<(), String> {
+        let code = identity::normalize(code);
+        if code.len() < 8 {
+            return Err("that doesn't look like a group code".into());
+        }
+        {
+            let mut cfg = self.cfg.lock();
+            if !cfg.groups.iter().any(|g| g.code == code) {
+                cfg.groups.push(SavedGroup { code: code.clone(), name: None });
+                cfg.save();
+            }
+        }
+        self.switch_group(Some(&code));
+        Ok(())
+    }
+
+    /// Starts a new group called `name` and switches to it. Returns its code
+    /// (`XXXX-XXXX-…`) to send to friends. The name is given to the broker
+    /// when we first connect with it.
+    pub fn create_group(&self, name: &str) -> Result<String, String> {
+        let name = clip(name);
+        if name.is_empty() {
+            return Err("give it a name".into());
+        }
+        let code = identity::normalize(&identity::new_code());
+        {
+            let mut cfg = self.cfg.lock();
+            cfg.groups.push(SavedGroup { code: code.clone(), name: Some(name) });
+            cfg.save();
+        }
+        self.switch_group(Some(&code));
+        Ok(identity::pretty_code(&code))
+    }
+
+    /// Forgets a group (its code is needed to come back). Leaving the active
+    /// group switches to the next one, if any.
+    pub fn leave_group(&self, code: &str) {
+        let code = identity::normalize(code);
+        let next = {
+            let mut cfg = self.cfg.lock();
+            cfg.groups.retain(|g| g.code != code);
+            cfg.save();
+            (cfg.active_group.as_deref() == Some(&code)).then(|| cfg.groups.first().map(|g| g.code.clone()))
+        };
+        if let Some(next) = next {
+            self.switch_group(next.as_deref());
+        }
     }
 
     pub fn set_broker(&self, address: &str) {
@@ -601,7 +777,7 @@ impl Engine {
         self.broker_changed.notify_one();
     }
 
-    /// Moves us to `to` (`None` = the lobby) if that channel is open.
+    /// Moves us to `to` if that channel is open; `None` leaves voice.
     pub fn join(&self, to: Option<ChannelRef>) -> Result<(), String> {
         if let Some(r) = to
             && !self.channel_open(r)
@@ -610,20 +786,25 @@ impl Engine {
         }
         *self.channel.lock() = to;
         self.reroute();
-        self.broadcast_status();
+        self.publish();
         Ok(())
+    }
+
+    /// Leaves our voice channel: no voice in or out until we join another.
+    pub fn disconnect(&self) {
+        let _ = self.join(None);
     }
 
     /// Creates a channel (kept by the broker for the group) and moves us in.
     pub fn create_channel(&self, name: &str) -> Result<(), String> {
-        let name: String = name.trim().chars().take(32).collect();
+        let name = clip(name);
         if name.is_empty() {
             return Err("give it a name".into());
         }
         let channel = Channel { id: identity::random_u64(), name };
         {
             let tx = self.broker_tx.lock();
-            let tx = tx.as_ref().ok_or("channels live on the broker: set a group code and get connected first")?;
+            let tx = tx.as_ref().ok_or("channels live on the broker: wait until you're connected")?;
             let _ = tx.send(ToBroker::CreateChannel(channel.clone()));
         }
         let id = channel.id;
@@ -631,7 +812,7 @@ impl Engine {
         self.join(Some(ChannelRef { owner: self.me, id }))
     }
 
-    /// Deletes one of our channels for good; anyone in it drops to the lobby.
+    /// Deletes one of our channels for good; anyone in it leaves voice.
     pub fn delete_channel(&self, id: ChannelId) {
         if let Some(tx) = self.broker_tx.lock().as_ref() {
             let _ = tx.send(ToBroker::DeleteChannel(id));
@@ -639,7 +820,7 @@ impl Engine {
         self.channels.lock().retain(|e| !(e.owner == self.me && e.channel.id == id));
         self.pending_channels.lock().retain(|(c, _)| c.id != id);
         self.reroute();
-        self.broadcast_status();
+        self.publish();
     }
 
     pub fn take_notice(&self) -> Option<String> {
@@ -654,8 +835,8 @@ impl Engine {
         self.channels.lock().iter().any(|e| e.owner == r.owner && e.channel.id == r.id)
     }
 
-    /// Recomputes who we exchange voice with. If our channel closed (its
-    /// owner left or deleted it), drops us back to the lobby.
+    /// Recomputes who we exchange voice with: the peers in our channel, or
+    /// nobody when we're not in one. If our channel was deleted, takes us out.
     fn reroute(&self) {
         let current = *self.channel.lock();
         let mut here = current;
@@ -664,31 +845,39 @@ impl Engine {
         {
             here = None;
             *self.channel.lock() = None;
-            *self.notice.lock() = Some("The channel was deleted by the person who made it. You're back in the lobby.".into());
+            *self.notice.lock() = Some("The channel was deleted by the person who made it.".into());
         }
         {
             let mut company = self.company.lock();
             let peers = self.peers.read();
             let mut with_us = HashSet::new();
             for p in peers.values() {
-                let in_channel = p.status.lock().channel == here;
+                let in_channel = here.is_some() && p.status.lock().channel == here;
                 p.audio.set_in_channel(in_channel);
                 if in_channel && p.heard.load(Ordering::Relaxed) {
                     with_us.insert(p.id);
                 }
             }
-            // Our own moves change who's around without anyone coming or going.
-            if company.0 == here {
-                if with_us.iter().any(|id| !company.1.contains(id)) {
-                    self.audio.play_cue(Cue::Enter);
-                } else if company.1.iter().any(|id| !with_us.contains(id)) {
-                    self.audio.play_cue(Cue::Leave);
+            // Our own moves have their own sounds; nobody else came or went.
+            match (company.0, here) {
+                (before, now) if before == now => {
+                    if with_us.iter().any(|id| !company.1.contains(id)) {
+                        self.audio.play_cue(Cue::Enter);
+                    } else if company.1.iter().any(|id| !with_us.contains(id)) {
+                        self.audio.play_cue(Cue::Leave);
+                    }
                 }
+                (None, Some(_)) => self.audio.play_cue(Cue::YouJoined),
+                (Some(_), None) => self.audio.play_cue(Cue::YouLeft),
+                (Some(_), Some(_)) => self.audio.play_cue(Cue::YouSwitched),
+                (None, None) => unreachable!("covered by the first arm"),
             }
             *company = (here, with_us);
         }
         if here != current {
-            self.broadcast_status();
+            self.publish();
+        } else {
+            self.share_cues();
         }
     }
 
@@ -735,17 +924,17 @@ impl Engine {
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
         self.audio.muted.store(muted, Ordering::Relaxed);
-        self.broadcast_status();
+        self.publish();
     }
 
     pub fn set_deafened(&self, deafened: bool) {
         self.deafened.store(deafened, Ordering::Relaxed);
         self.audio.deafened.store(deafened, Ordering::Relaxed);
-        self.broadcast_status();
+        self.publish();
     }
 
     pub fn set_name(&self, name: String) {
-        let name = name.trim().chars().take(32).collect::<String>();
+        let name = clip(&name);
         if name.is_empty() {
             return;
         }
@@ -753,7 +942,7 @@ impl Engine {
         cfg.name = name;
         cfg.save();
         drop(cfg);
-        self.broadcast_status();
+        self.publish();
     }
 
     /// Starts sharing `source`. Returns a warning if it had to fall back.
@@ -762,16 +951,31 @@ impl Engine {
         let audio = self.cfg.lock().share_audio;
         let (hub, warning) = Hub::start(source, audio, self.me)?;
         *self.share.lock() = Some(hub);
-        self.broadcast_status();
+        self.publish();
         Ok(warning)
     }
 
     pub fn stop_share(&self) {
-        // Release the lock before announcing: the status reads `share` too.
+        // Take it out first: `publish` reads `share` too.
         let hub = self.share.lock().take();
         if let Some(hub) = hub {
             hub.stop();
-            self.broadcast_status();
+            self.publish();
+        }
+    }
+
+    /// Cleans up a share that ended by itself (the shared window closed, the
+    /// capture failed) and says so. [`Self::local_status`] already leaves a
+    /// stopped share out, so peers hear about it from the next publish.
+    fn reap_share(&self) {
+        let dead = {
+            let mut s = self.share.lock();
+            if s.as_ref().is_some_and(|h| h.is_stopped()) { s.take() } else { None }
+        };
+        if let Some(hub) = dead {
+            hub.stop(); // releases the capture and audio loopback
+            self.notify("Screen sharing stopped: what you shared went away.".into());
+            self.publish();
         }
     }
 
@@ -925,34 +1129,105 @@ impl Engine {
         Some(result)
     }
 
-    /// Connects to `host[:port]` and remembers it for automatic reconnects.
-    pub fn connect_manual(self: &Arc<Self>, target: &str) -> Result<(), String> {
-        let target = target.trim();
-        let addrs = net::discovery::resolve(target);
-        if addrs.is_empty() {
-            return Err("could not resolve address".into());
+    // --- soundpad -----------------------------------------------------------
+
+    /// Plays pad `id` to everyone in our channel (cutting off our last one).
+    pub fn play_pad(&self, id: &str) -> Result<(), String> {
+        if self.channel.lock().is_none() {
+            return Err("join a channel to play sounds".into());
         }
-        {
-            let mut cfg = self.cfg.lock();
-            if !cfg.manual_peers.iter().any(|p| p == target) {
-                cfg.manual_peers.push(target.to_string());
-                cfg.save();
-            }
-        }
-        quic::dial(self, addrs, None);
+        let ours = self.our_pad(id);
+        let sound = self.pads.get(id, ours.as_ref().map(|(g, p)| (g.as_str(), p)))?;
+        self.audio.play_pad(sound);
         Ok(())
     }
 
-    pub fn is_connected_to(&self, addr: SocketAddr) -> bool {
-        let addr = net::unmap(addr);
-        self.peers.read().values().any(|p| p.addr == addr)
+    pub fn stop_pad(&self) {
+        self.audio.stop_pad();
     }
 
-    fn internet_view(&self) -> InternetView {
+    /// The active group and our entry for pad `id`, if we added it there.
+    fn our_pad(&self, id: &str) -> Option<(String, crate::config::PadSound)> {
         let cfg = self.cfg.lock();
-        let group_code = identity::pretty_code(&cfg.group_code);
-        let broker = cfg.broker.clone();
+        let group = cfg.active_group.clone()?;
+        let pad = cfg.soundpads.get(&group)?.iter().find(|p| p.id == id)?.clone();
+        Some((group, pad))
+    }
+
+    /// Adds a sound file to the active group's soundpad (blocking: decodes
+    /// and measures it). Returns its name.
+    pub fn add_pad(&self, path: &std::path::Path) -> Result<String, String> {
+        let group = self.cfg.lock().active_group.clone().ok_or("join a group first")?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().replace(['_', '-'], " ");
+        let name = match clip(&stem) {
+            n if n.is_empty() => "Sound".to_string(),
+            n => n,
+        };
+        let id = format!("{:016x}", identity::random_u64());
+        let (pad, sound) = soundpad::import(&group, path, id.clone(), name.clone())?;
+        self.pads.insert(&id, sound);
+        let mut cfg = self.cfg.lock();
+        cfg.soundpads.entry(group).or_default().push(pad);
+        cfg.save();
+        Ok(name)
+    }
+
+    pub fn rename_pad(&self, id: &str, name: &str) {
+        let name = clip(name);
+        if name.is_empty() {
+            return;
+        }
+        let mut cfg = self.cfg.lock();
+        let Some(group) = cfg.active_group.clone() else { return };
+        if let Some(p) = cfg.soundpads.get_mut(&group).and_then(|l| l.iter_mut().find(|p| p.id == id)) {
+            p.name = name;
+            cfg.save();
+        }
+    }
+
+    /// Takes one of our sounds off the active group's soundpad and deletes
+    /// our copy of the file.
+    pub fn remove_pad(&self, id: &str) {
+        let mut cfg = self.cfg.lock();
+        let Some(group) = cfg.active_group.clone() else { return };
+        let Some(list) = cfg.soundpads.get_mut(&group) else { return };
+        let Some(i) = list.iter().position(|p| p.id == id) else { return };
+        let pad = list.remove(i);
+        if list.is_empty() {
+            cfg.soundpads.remove(&group);
+        }
+        cfg.save();
         drop(cfg);
+        self.pads.forget(id);
+        let _ = std::fs::remove_file(soundpad::folder(&group).join(pad.file));
+    }
+
+    /// Volume of everyone's soundpad sounds (0..1).
+    pub fn set_pad_volume(&self, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        self.audio.pad_volume.store(v);
+        let mut cfg = self.cfg.lock();
+        cfg.soundpad_volume = v;
+        cfg.save();
+    }
+
+    fn group_views(&self) -> Vec<GroupView> {
+        let cfg = self.cfg.lock();
+        cfg.groups
+            .iter()
+            .map(|g| GroupView {
+                code: g.code.clone(),
+                name: g.name.clone().unwrap_or_else(|| Group::from_code(&g.code).fallback_name()),
+                active: cfg.active_group.as_ref() == Some(&g.code),
+            })
+            .collect()
+    }
+
+    fn internet_view(&self, groups: &[GroupView]) -> InternetView {
+        let active = groups.iter().find(|g| g.active);
+        let group_code = active.map(|g| identity::pretty_code(&g.code)).unwrap_or_default();
+        let group_name = active.map(|g| g.name.clone()).unwrap_or_default();
+        let broker = self.cfg.lock().broker.clone();
         let peers = self.peers.read();
         let waiting = self
             .members
@@ -963,6 +1238,7 @@ impl Engine {
             .collect();
         InternetView {
             group_code,
+            group_name,
             broker,
             status: self.broker_status.lock().clone(),
             portmap: self.portmap.lock().clone(),
@@ -971,23 +1247,13 @@ impl Engine {
         }
     }
 
-    /// Drops a share whose source went away (e.g. the window closed) and tells
-    /// peers. Safe to call often: it only broadcasts once per dead share.
-    pub fn reap_share(&self) {
-        // Release the lock before announcing: `local_status` reads `share` too.
-        let dead = {
-            let mut s = self.share.lock();
-            if s.as_ref().is_some_and(|h| h.is_stopped()) { s.take() } else { None }
-        };
-        if let Some(hub) = dead {
-            hub.stop(); // only if it's idempotent; otherwise drop this line
-            self.notify("The shared window was closed.".into());
-            self.broadcast_status();
-        }
+    /// The mic level and whether we're transmitting speech: two atomic loads,
+    /// cheap enough for every animation frame.
+    pub fn mic_level(&self) -> (f32, bool) {
+        (self.audio.local_level.load(), self.audio.local_voice.load(Ordering::Relaxed))
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.reap_share();
         let a = &self.audio;
         let hub = self.share_hub();
         let echo_delay = a.echo_delay_ms.load();
@@ -1034,6 +1300,7 @@ impl Engine {
                     stream_jitter: *au.stream_stats.lock(),
                     stream_net: *au.stream_net.lock(),
                     streaming: au.streaming(),
+                    pad: au.in_channel() && au.pad_active(),
                     channel: st.channel,
                 }
             })
@@ -1052,18 +1319,19 @@ impl Engine {
             None => (None, None),
         };
         let channels = self.channel_views();
-        let internet = self.internet_view();
+        let groups = self.group_views();
+        let internet = self.internet_view(&groups);
         let cfg = self.cfg.lock();
         Snapshot {
             me,
             peers,
             channel: *self.channel.lock(),
             channels,
+            groups,
             internet,
             devices: a.status.lock().clone(),
             watching,
             video,
-            addresses: net::local_ipv4s().iter().map(|ip| format!("{ip}:{}", self.net.port)).collect(),
             playback_underruns: a.playback_underruns(),
             send_errors: a.send_errors(),
             echo_cancel: cfg.echo_cancel,
@@ -1073,6 +1341,9 @@ impl Engine {
             suppression_amount: cfg.suppression_amount,
             share_audio: cfg.share_audio,
             stream_volume: cfg.stream_volume,
+            pads: soundpad::pads(&cfg, cfg.active_group.as_deref()),
+            pad_volume: cfg.soundpad_volume,
+            pad_playing: a.pad_playing.load(Ordering::Relaxed),
             max_volume: cfg.max_volume,
             mic_gain_db: cfg.mic_gain_db,
             profile: a.profile_view.lock().clone(),
@@ -1089,6 +1360,11 @@ pub enum Toggle {
     CrosstalkCancel,
     NoiseGate,
     NoiseSuppression,
+}
+
+/// A name as typed: trimmed, no control characters, at most [`MAX_NAME`].
+fn clip(name: &str) -> String {
+    name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect()
 }
 
 fn device_spec(cfg: &Config) -> DeviceSpec {

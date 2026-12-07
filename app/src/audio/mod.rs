@@ -7,11 +7,15 @@
 //!                                                      └─► crosstalk reference
 //!  peer voice ─► jitter ─► crosstalk cancel ─► residual suppress ─► gain ─┐
 //!  peer screen audio (stereo) ─► jitter ─► stream volume ───────────────┐ │
-//!  enter/leave sounds ────────────────────────────────────────────────┐ │ │
-//!                                                              mix ◄──┴─┴─┘
+//!  peer soundpad (stereo) ─► jitter ─► soundpad volume ───────────────┐ │ │
+//!  our soundpad ─┬─► QUIC datagrams to peers in our channel           │ │ │
+//!                └─► soundpad volume ───────────────────────────────┐ │ │ │
+//!  notification sounds ───────────────────────────────────────────┐ │ │ │ │
+//!                                                          mix ◄──┴─┴─┴─┴─┘
 //!  mix ─► limiter ─► drift-corrected resampler ─► playback ─► speakers
 //! ```
 
+pub mod clip;
 mod cues;
 pub mod device;
 pub mod dsp;
@@ -26,7 +30,7 @@ mod resample;
 
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -64,6 +68,9 @@ pub struct PeerAudio {
     pub link: crate::net::Link,
     voice: Mutex<JitterBuffer<BLOCK>>,
     stream: Mutex<JitterBuffer<STEREO_BLOCK>>,
+    /// Their soundpad, interleaved stereo; only arrives while a sound plays.
+    pad: Mutex<JitterBuffer<STEREO_BLOCK>>,
+    pub last_pad_us: AtomicU64,
     pub volume: AtomicF32,
     pub level: AtomicF32,
     pub voice_active: AtomicBool,
@@ -130,6 +137,11 @@ impl PeerAudio {
         self.in_channel.load(Ordering::Relaxed)
     }
 
+    /// One of their soundpad sounds is playing.
+    pub fn pad_active(&self) -> bool {
+        clock::now_us().saturating_sub(self.last_pad_us.load(Ordering::Relaxed)) < 100_000
+    }
+
     pub fn set_in_channel(&self, on: bool) {
         if self.in_channel.swap(on, Ordering::Relaxed) == on {
             return;
@@ -158,6 +170,12 @@ pub struct AudioShared {
     pub noise_suppression: AtomicBool,
     pub suppression_amount: AtomicF32,
     pub stream_volume: AtomicF32,
+    /// Volume of everyone's soundpad sounds, ours included.
+    pub pad_volume: AtomicF32,
+    /// Our soundpad: what to start or stop on the next DSP tick.
+    pad_cmd: Mutex<Option<PadCmd>>,
+    /// One of our soundpad sounds is going out.
+    pub pad_playing: AtomicBool,
     /// Manual microphone gain (linear), set by the user for quiet mics.
     pub mic_gain: AtomicF32,
     /// The voice profile as the UI shows it, refreshed by the DSP ~50 times/s.
@@ -183,8 +201,17 @@ pub struct AudioShared {
     /// Set by the UI: save the diagnostic recording now.
     snapshot_request: AtomicBool,
     snapshot_result: Mutex<Option<Result<PathBuf, String>>>,
-    /// Notification sound to start on the next DSP tick (0 = none).
-    cue: AtomicU8,
+    /// Notification sounds to start on the next DSP tick ([`Cue::bit`]s).
+    cues: AtomicU32,
+    /// Every cue played, for `--headless` to print (`None`: not kept).
+    cue_log: Mutex<Option<Vec<Cue>>>,
+}
+
+/// A soundpad request for the DSP thread.
+pub enum PadCmd {
+    /// Play this (interleaved stereo, normalised), cutting off whatever plays.
+    Play(Arc<Vec<f32>>),
+    Stop,
 }
 
 pub struct AudioSettings {
@@ -195,6 +222,7 @@ pub struct AudioSettings {
     pub noise_suppression: bool,
     pub suppression_amount: f32,
     pub stream_volume: f32,
+    pub pad_volume: f32,
     pub mic_gain_db: f32,
     pub profile_learning: bool,
     pub gate_threshold: f32,
@@ -216,6 +244,9 @@ impl AudioShared {
             noise_suppression: AtomicBool::new(settings.noise_suppression),
             suppression_amount: AtomicF32::new(settings.suppression_amount),
             stream_volume: AtomicF32::new(settings.stream_volume),
+            pad_volume: AtomicF32::new(settings.pad_volume),
+            pad_cmd: Mutex::new(None),
+            pad_playing: AtomicBool::new(false),
             mic_gain: AtomicF32::new(db_to_gain(settings.mic_gain_db)),
             profile_view: Mutex::new(ProfileView::default()),
             profile_edits: Mutex::new(Vec::new()),
@@ -234,7 +265,8 @@ impl AudioShared {
             profile_path: settings.profile_path,
             snapshot_request: AtomicBool::new(false),
             snapshot_result: Mutex::new(None),
-            cue: AtomicU8::new(0),
+            cues: AtomicU32::new(0),
+            cue_log: Mutex::new(None),
         });
 
         let s = shared.clone();
@@ -264,6 +296,8 @@ impl AudioShared {
             voice: Mutex::new(JitterBuffer::new(1)),
             // System audio arrives in 10 ms bursts (the sender's capture period).
             stream: Mutex::new(JitterBuffer::new(2).with_min_target(4)),
+            pad: Mutex::new(pad_buffer()),
+            last_pad_us: AtomicU64::new(0),
             volume: AtomicF32::new(volume),
             level: AtomicF32::new(0.0),
             voice_active: AtomicBool::new(false),
@@ -272,7 +306,8 @@ impl AudioShared {
             last_packet_us: AtomicU64::new(0),
             last_stream_us: AtomicU64::new(0),
             stats: Mutex::new(JitterStats::default()),
-            in_channel: AtomicBool::new(true),
+            // Nobody shares our channel until `Engine::reroute` says so.
+            in_channel: AtomicBool::new(false),
             net: Mutex::new(NetStats::default()),
             stream_stats: Mutex::new(JitterStats::default()),
             stream_net: Mutex::new(NetStats::default()),
@@ -317,6 +352,38 @@ impl AudioShared {
         peer.stream.lock().push(seq, block, now);
     }
 
+    /// Soundpad packet (interleaved stereo). Sounds come one at a time with
+    /// silence between, so each starts on a fresh buffer.
+    pub fn receive_pad(&self, sender: PeerId, seq: u32, pcm: &[u8]) {
+        let Some(peer) = self.peer(sender) else { return };
+        if !peer.in_channel() {
+            return;
+        }
+        let mut block = [0f32; STEREO_BLOCK];
+        protocol::decode_pcm(pcm, &mut block);
+        let now = clock::now_us();
+        let last = peer.last_pad_us.swap(now, Ordering::Relaxed);
+        let mut jb = peer.pad.lock();
+        if now.saturating_sub(last) > 300_000 {
+            *jb = pad_buffer();
+        }
+        jb.push(seq, block, now);
+    }
+
+    /// Sends `sound` to everyone in our channel (and plays it here).
+    pub fn play_pad(&self, sound: Arc<Vec<f32>>) {
+        *self.pad_cmd.lock() = Some(PadCmd::Play(sound));
+    }
+
+    pub fn stop_pad(&self) {
+        *self.pad_cmd.lock() = Some(PadCmd::Stop);
+    }
+
+    /// The pending soundpad request (the DSP thread takes it without waiting).
+    fn take_pad_cmd(&self) -> Option<PadCmd> {
+        self.pad_cmd.try_lock().and_then(|mut c| c.take())
+    }
+
     pub fn set_spec(&self, spec: DeviceSpec) {
         *self.spec.lock() = spec.clone();
         if let Some(tx) = self.dev_tx.lock().as_ref() {
@@ -335,7 +402,19 @@ impl AudioShared {
     }
 
     pub fn play_cue(&self, cue: Cue) {
-        self.cue.store(cue as u8, Ordering::Relaxed);
+        self.cues.fetch_or(cue.bit(), Ordering::Relaxed);
+        if let Some(log) = self.cue_log.lock().as_mut() {
+            log.push(cue);
+        }
+    }
+
+    /// Keeps a list of the cues played, see [`Self::take_cue_log`].
+    pub fn log_cues(&self) {
+        *self.cue_log.lock() = Some(Vec::new());
+    }
+
+    pub fn take_cue_log(&self) -> Vec<Cue> {
+        self.cue_log.lock().as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     pub fn edit_profile(&self, edit: ProfileEdit) {
@@ -358,6 +437,11 @@ impl AudioShared {
     pub fn playback_underruns(&self) -> u64 {
         self.counters.output_underruns.load(Ordering::Relaxed)
     }
+}
+
+/// Soundpad packets come in the voice's rhythm (bursts of up to 10 ms).
+fn pad_buffer() -> JitterBuffer<STEREO_BLOCK> {
+    JitterBuffer::new(2).with_min_target(4)
 }
 
 pub fn db_to_gain(db: f32) -> f32 {

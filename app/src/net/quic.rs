@@ -84,14 +84,17 @@ pub fn spawn_accept(engine: Arc<Engine>) {
     });
 }
 
+/// Our hello, proving we know the group code; `None` without a group (we
+/// talk to nobody then).
 fn hello(engine: &Engine, conn: &quinn::Connection, kind: StreamKind) -> Option<Hello> {
     let secret = tls::session_secret(conn)?;
-    Some(Hello { name: engine.name(), kind, proof: engine.group().proof(&secret, engine.me) })
+    Some(Hello { name: engine.name(), kind, proof: engine.group()?.proof(&secret, engine.me) })
 }
 
 /// Is the other side in our group? (It proved it knows the code.)
 fn admitted(engine: &Engine, conn: &quinn::Connection, id: PeerId, hello: &Hello) -> bool {
-    tls::session_secret(conn).is_some_and(|s| engine.group().verify(&s, id, &hello.proof))
+    let Some(group) = engine.group() else { return false };
+    tls::session_secret(conn).is_some_and(|s| group.verify(&s, id, &hello.proof))
 }
 
 fn refuse(conn: &quinn::Connection) {
@@ -138,15 +141,10 @@ async fn accept(engine: Arc<Engine>, incoming: quinn::Incoming) -> Option<()> {
     Some(())
 }
 
-/// Connects to whichever of `addrs` answers first. `expected` is the peer's
-/// id when known, which keeps one attempt per peer in flight.
-pub fn dial(engine: &Arc<Engine>, addrs: Vec<SocketAddr>, expected: Option<PeerId>) {
-    if addrs.is_empty() {
-        return;
-    }
-    if let Some(id) = expected
-        && (engine.peers.read().contains_key(&id) || !engine.connecting.lock().insert(id))
-    {
+/// Connects to `expected` at whichever of `addrs` answers first, unless
+/// we're connected or already trying (one attempt per peer in flight).
+pub fn dial(engine: &Arc<Engine>, addrs: Vec<SocketAddr>, expected: PeerId) {
+    if addrs.is_empty() || engine.peers.read().contains_key(&expected) || !engine.connecting.lock().insert(expected) {
         return;
     }
     let engine = engine.clone();
@@ -154,9 +152,7 @@ pub fn dial(engine: &Arc<Engine>, addrs: Vec<SocketAddr>, expected: Option<PeerI
         if let Some(conn) = engine.net.connect_any(&addrs).await {
             dialed(engine.clone(), conn).await;
         }
-        if let Some(id) = expected {
-            engine.connecting.lock().remove(&id);
-        }
+        engine.connecting.lock().remove(&expected);
     });
 }
 
@@ -195,8 +191,21 @@ async fn run_peer(
         conn.close(0u32.into(), b"duplicate");
         return;
     };
+    // Our status first, then again whenever it changes; one-off messages
+    // (`Bye`) in between.
+    let mut status = engine.status_updates();
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                changed = status.changed() => match changed {
+                    Ok(()) => Ctrl::Status(status.borrow_and_update().clone()),
+                    Err(_) => break,
+                },
+            };
             let bye = matches!(msg, Ctrl::Bye);
             if wire::send_msg(&mut send, &msg).await.is_err() || bye {
                 break;

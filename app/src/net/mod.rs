@@ -4,13 +4,12 @@
 //!   which is also how NAT hole punching happens), the handshake with group
 //!   proofs, and the per-peer control stream.
 //! - `media`: voice/stream-audio datagrams and clock pings.
-//! - `discovery`: LAN broadcast beacons and manual `host[:port]` peers.
-//! - `broker`: the internet meeting point (presence, addresses, channels).
+//! - `broker`: the meeting point (presence, addresses, group names,
+//!   channels). It's the only way peers find each other.
 //! - `portmap`: asks the router for a port mapping (UPnP) so others can
 //!   reach us even when hole punching alone wouldn't.
 
 pub mod broker;
-pub mod discovery;
 pub mod media;
 pub mod portmap;
 pub mod quic;
@@ -154,30 +153,18 @@ fn disable_connreset(socket: &UdpSocket) {
 #[cfg(not(windows))]
 fn disable_connreset(_: &UdpSocket) {}
 
-pub struct LocalNet {
-    pub ip: Ipv4Addr,
-    pub broadcast: Ipv4Addr,
-}
-
-pub fn local_networks() -> Vec<LocalNet> {
+/// This machine's IPv4 addresses. Sent to the broker as candidates, so a
+/// friend behind the same router can connect without leaving the network.
+pub fn local_ipv4s() -> Vec<IpAddr> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|i| !i.is_loopback() && i.is_oper_up())
         .filter_map(|i| match i.addr {
-            if_addrs::IfAddr::V4(v4) if !v4.ip.is_link_local() => {
-                let broadcast = v4
-                    .broadcast
-                    .unwrap_or_else(|| Ipv4Addr::from(u32::from(v4.ip) | !u32::from(v4.netmask)));
-                Some(LocalNet { ip: v4.ip, broadcast })
-            }
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_link_local() => Some(IpAddr::V4(v4.ip)),
             _ => None,
         })
         .collect()
-}
-
-pub fn local_ipv4s() -> Vec<IpAddr> {
-    local_networks().into_iter().map(|n| IpAddr::V4(n.ip)).collect()
 }
 
 /// Globally routable IPv6 addresses of this machine (no NAT in the way, only

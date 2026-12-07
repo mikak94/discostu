@@ -11,6 +11,29 @@ use crate::protocol::{Channel, PeerId};
 /// The public broker this build connects to unless told otherwise.
 pub const DEFAULT_BROKER: &str = "discostu-broker.fly.dev";
 
+/// A friends group we're in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedGroup {
+    /// Normalized code.
+    pub code: String,
+    /// As the broker last told us (or as we chose, for groups we made);
+    /// `None` for groups made before groups had names.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// A sound we added to a group's soundpad. The file is copied into
+/// [`crate::soundpad::folder`]; it stays on this computer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PadSound {
+    pub id: String,
+    pub name: String,
+    /// File name within the group's soundpad folder.
+    pub file: String,
+    /// Brings it to [`crate::audio::clip::TARGET_LUFS`]; measured when added.
+    pub gain_db: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -27,6 +50,10 @@ pub struct Config {
     pub exclusive_audio: bool,
     /// Volume of screen-share audio from others.
     pub stream_volume: f32,
+    /// Volume of soundpad sounds (everyone's, ours included).
+    pub soundpad_volume: f32,
+    /// Sounds we added to each group's soundpad, by group code.
+    pub soundpads: HashMap<String, Vec<PadSound>>,
     /// Send system/app audio along with screen shares.
     pub share_audio: bool,
     /// Cancel our own speaker output from our microphone.
@@ -39,14 +66,17 @@ pub struct Config {
     pub noise_suppression: bool,
     /// How deep it suppresses: 1 = as trained, 0 = not at all.
     pub suppression_amount: f32,
-    /// Friends group code (normalized). Empty: no group, LAN only.
-    pub group_code: String,
-    /// `host[:port]` of the broker; empty turns internet connections off.
+    /// Friends groups we belong to, in sidebar order.
+    pub groups: Vec<SavedGroup>,
+    /// Code of the group we're in now; `None`: no group, nobody to talk to.
+    pub active_group: Option<String>,
+    /// The single group code of older versions, moved into `groups` on load.
+    #[serde(skip_serializing)]
+    group_code: String,
+    /// `host[:port]` of the broker; empty turns connections off.
     pub broker: String,
     /// Broker address → certificate fingerprint seen on first connect.
     pub broker_pins: HashMap<String, String>,
-    /// `host[:port]` entries to connect to when broadcast discovery is blocked.
-    pub manual_peers: Vec<String>,
     /// Channels from before they lived on the broker; handed over on the
     /// first broker connection, then empty.
     pub channels: Vec<Channel>,
@@ -75,16 +105,19 @@ impl Default for Config {
             mic_channel: None,
             exclusive_audio: false,
             stream_volume: 1.0,
+            soundpad_volume: 0.7,
+            soundpads: HashMap::new(),
             share_audio: true,
             echo_cancel: true,
             crosstalk_cancel: true,
             noise_gate: true,
             noise_suppression: false,
             suppression_amount: 1.0,
+            groups: Vec::new(),
+            active_group: None,
             group_code: String::new(),
             broker: DEFAULT_BROKER.into(),
             broker_pins: HashMap::new(),
-            manual_peers: Vec::new(),
             channels: Vec::new(),
             mic_gain_db: 0.0,
             profile_learning: true,
@@ -112,12 +145,22 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let cfg = std::fs::read(Self::path())
+        let mut cfg = std::fs::read(Self::path())
             .ok()
             .and_then(|b| serde_json::from_slice::<Config>(&b).ok())
             .unwrap_or_default();
+        cfg.migrate();
         cfg.save();
         cfg
+    }
+
+    /// Older versions had one group, kept as a bare code.
+    fn migrate(&mut self) {
+        let code = std::mem::take(&mut self.group_code);
+        if !code.is_empty() && !self.groups.iter().any(|g| g.code == code) {
+            self.groups.push(SavedGroup { code: code.clone(), name: None });
+            self.active_group.get_or_insert(code);
+        }
     }
 
     pub fn save(&self) {
@@ -135,4 +178,19 @@ fn default_name() -> String {
     std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "stu".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_group_code_becomes_the_active_group() {
+        let mut cfg: Config = serde_json::from_str(r#"{"group_code": "ABCDEFGH"}"#).unwrap();
+        cfg.migrate();
+        assert_eq!(cfg.groups, vec![SavedGroup { code: "ABCDEFGH".into(), name: None }]);
+        assert_eq!(cfg.active_group.as_deref(), Some("ABCDEFGH"));
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(!saved.contains("group_code"), "the old field isn't written back");
+    }
 }

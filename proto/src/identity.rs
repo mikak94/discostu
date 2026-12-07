@@ -92,13 +92,11 @@ pub fn fingerprint(cert: &[u8]) -> String {
 
 pub type GroupId = [u8; 32];
 
-/// A friends group, from its shared code. The empty code is the open LAN
-/// group: everyone on the network without a code (the broker refuses it).
+/// A friends group, from its shared code.
 #[derive(Clone)]
 pub struct Group {
     pub id: GroupId,
     key: [u8; 32],
-    pub tag: u64,
     pub code: String,
 }
 
@@ -108,17 +106,12 @@ impl Group {
     pub fn from_code(code: &str) -> Self {
         let code = normalize(code);
         let c = code.as_bytes();
-        let tag = sha256(&[b"discostu/group-tag\0", c]);
-        Self {
-            id: sha256(&[b"discostu/group-id\0", c]),
-            key: sha256(&[b"discostu/group-key\0", c]),
-            tag: u64::from_le_bytes(tag[..8].try_into().expect("8 bytes")),
-            code,
-        }
+        Self { id: sha256(&[b"discostu/group-id\0", c]), key: sha256(&[b"discostu/group-key\0", c]), code }
     }
 
-    pub fn is_open(&self) -> bool {
-        self.code.is_empty()
+    /// What to call a group that has no name (made before groups had names).
+    pub fn fallback_name(&self) -> String {
+        format!("Group {}", self.code.get(..4).unwrap_or(&self.code))
     }
 
     /// Proof that `prover` knows the code, bound to one TLS session through

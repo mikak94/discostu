@@ -162,12 +162,13 @@ impl VideoHub {
         })
         .map_err(|e| format!("capture: {e}"))?;
 
-        // Watch for the shared window closing.
+        // The shared window closing (or the monitor going away) ends the
+        // share; the engine notices `is_stopped` and tells everyone.
         {
             let (closed, stop) = (wgc.closed.clone(), stop.clone());
             thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    if closed.load(Ordering::Relaxed) {
+                    if closed.load(Ordering::Relaxed) || !capture::target_alive(target) {
                         stop.store(true, Ordering::Relaxed);
                     }
                     thread::sleep(Duration::from_millis(200));
