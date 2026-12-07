@@ -30,15 +30,35 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  # Tests and the release build share no compiled code (different profiles),
+  # so they run side by side on two runners, each with its own cache.
   build:
+    name: ${{ matrix.job }}
     runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - job: test
+            # CI only checks that the tests pass, not that the DSP keeps up
+            # in real time, so build them unoptimised and without debug info:
+            # a cold compile takes a fifth of the dev profile's time, and the
+            # tests still run in seconds.
+            run: >-
+              cargo test --locked -p discostu
+              --config profile.dev.opt-level=0
+              --config 'profile.dev.package."*".opt-level=0'
+              --config profile.dev.debug=false
+          - job: release
+            run: DISCOSTU_BUILD=${{ github.run_number }} cargo build --locked --release -p discostu
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.job }}
       # asio-sys needs the ASIO SDK and libclang (preinstalled on the runner,
       # see .cargo/config.toml). Its build script would fetch the SDK itself,
       # but unpacks it with PowerShell's Expand-Archive, which fails on current
@@ -53,24 +73,33 @@ jobs:
           root=$(dirname "$(dirname "$header")")
           test -f "$root/common/asio.h" -a -d "$root/host/pc"
           echo "CPAL_ASIO_DIR=$(cygpath -w "$root")" >> "$GITHUB_ENV"
-      - run: cargo test --locked -p discostu
-      - run: cargo build --locked --release -p discostu
-        env:
-          DISCOSTU_BUILD: ${{ github.run_number }}
-      - uses: actions/upload-artifact@v4
+      - run: ${{ matrix.run }}
+        shell: bash
+      - if: matrix.job == 'release'
+        uses: actions/upload-artifact@v4
         with:
           name: discostu-build-${{ github.run_number }}
           path: target/release/discostu.exe
 
+  # Publishes only once both the tests and the release build have passed.
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: discostu-build-${{ github.run_number }}
       - name: Publish release
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: build-${{ github.run_number }}
         run: |
           git log -1 --format=%B > notes.txt
           # A re-run of the same build replaces its exe.
-          gh release create "$TAG" target/release/discostu.exe \
+          gh release create "$TAG" discostu.exe \
               --target "$GITHUB_SHA" --title "Build ${{ github.run_number }}" --notes-file notes.txt --latest \
-            || gh release upload "$TAG" target/release/discostu.exe --clobber
+            || gh release upload "$TAG" discostu.exe --clobber
