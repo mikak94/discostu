@@ -1,8 +1,7 @@
 //! Peer-to-peer wire formats.
 //!
-//! Everything between peers runs over QUIC on one UDP port (see [`crate::tls`]):
-//! - Discovery: postcard-encoded [`Beacon`] broadcast on the LAN (plain UDP,
-//!   only a hint: the QUIC handshake proves who is who).
+//! Everything between peers runs over QUIC on one UDP port (see [`crate::tls`]);
+//! peers find each other only through the broker ([`crate::broker`]).
 //! - Streams: `u32 LE length` + payload frames. The first frame each way is a
 //!   [`Hello`], then control streams carry [`Ctrl`] messages and screen
 //!   streams carry `screen::codec` frames.
@@ -15,26 +14,14 @@ use serde::{Deserialize, Serialize};
 
 pub type PeerId = u64;
 
-pub const MAGIC: [u8; 4] = *b"DSTU";
 /// Bumped on incompatible changes; also part of the QUIC ALPN.
-pub const VERSION: u16 = 3;
-pub const DISCOVERY_PORT: u16 = 47800;
+/// 4: `PeerStatus::channel == None` means "not in voice" (there's no lobby).
+pub const VERSION: u16 = 4;
 pub const DEFAULT_PORT: u16 = 47802;
 
 /// Audio is 48 kHz mono, sent in 2.5 ms blocks.
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const BLOCK: usize = 120;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Beacon {
-    pub magic: [u8; 4],
-    pub version: u16,
-    pub id: PeerId,
-    pub name: String,
-    pub port: u16,
-    /// [`crate::identity::Group::tag`]: only peers in the same group dial.
-    pub group: u64,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamKind {
@@ -62,15 +49,16 @@ pub struct ShareInfo {
 pub type ChannelId = u64;
 
 /// A voice channel. The broker keeps them per group until their creator
-/// deletes them, whether or not the creator is online. Membership is each peer's [`PeerStatus::channel`];
-/// audio stays peer-to-peer.
+/// deletes them, whether or not the creator is online. Membership is each
+/// peer's [`PeerStatus::channel`]; audio stays peer-to-peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: ChannelId,
     pub name: String,
 }
 
-/// Where a peer is. `None` in [`PeerStatus::channel`] is the lobby.
+/// Which channel a peer is in. `None` in [`PeerStatus::channel`]: none, so
+/// they send and hear no voice at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelRef {
     pub owner: PeerId,

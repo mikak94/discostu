@@ -5,6 +5,7 @@ mod profile_chart;
 mod taskbar;
 mod theme;
 mod video;
+mod vu;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use iced::widget::{
     canvas, Space, button, center, column, container, image, mouse_area, opaque, pick_list, row, scrollable, shader,
     slider, stack, svg, text, text_input, toggler, tooltip,
 };
-use iced::{Alignment, Color, Element, Font, Length, Size, Subscription, Task, Theme, window};
+use iced::animation::Easing;
+use iced::{Alignment, Animation, Color, Element, Font, Length, Size, Subscription, Task, Theme, window};
 
 use crate::audio::{DeviceSpec, Driver, ProfileEdit, device};
 use crate::engine::{BrokerStatus, Engine, PeerView, Snapshot, Toggle};
@@ -23,7 +25,7 @@ use crate::net::portmap::PortMap;
 use crate::protocol::{BLOCK, ChannelId, ChannelRef, PeerId, SAMPLE_RATE};
 use crate::screen::{self, Source, VideoSink};
 use icons::{Icon, icon};
-use theme::{ACCENT, AMBER, FAINT, GOLD, GREEN, MUTED, PINK, RED, TEXT, Tone, alpha, avatar_color};
+use theme::{ACCENT, AMBER, FAINT, GOLD, GREEN, MUTED, PINK, RED, TEXT, Tone, alpha, avatar_color, group_color};
 
 type El<'a> = Element<'a, Message>;
 
@@ -35,6 +37,13 @@ const APP_ICON: &[u8] = include_bytes!("../../assets/icon.png");
 /// The same badge as a vector, crisp at any size (`cargo run --example make_art`).
 const STU_BADGE: &[u8] = include_bytes!("../../assets/stu-badge.svg");
 const NEW_CHANNEL_INPUT: &str = "new-channel";
+const GROUP_NAME_INPUT: &str = "group-name";
+/// Redraw rate while something animates (otherwise the UI ticks at 20 Hz).
+const ANIMATION_FRAME: Duration = Duration::from_millis(16);
+/// How long the speaking ring takes to appear or fade.
+const RING_FADE: Duration = Duration::from_millis(220);
+/// Breaths per second of the speaking halo.
+const PULSE_HZ: f32 = 1.4;
 
 pub fn run() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
@@ -56,6 +65,7 @@ enum Overlay {
     None,
     Settings,
     SharePicker,
+    Groups,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,9 +111,10 @@ struct App {
     picker_tab: PickerTab,
     devices: DeviceLists,
     name_draft: String,
-    connect_draft: String,
     /// Friends group code being typed or pasted.
     group_draft: String,
+    /// Name for a new group.
+    group_name_draft: String,
     broker_draft: String,
     toast: Option<(String, Instant)>,
     fullscreen: bool,
@@ -114,12 +125,23 @@ struct App {
     new_channel: Option<String>,
     /// Own channel whose delete button was clicked once (click again to confirm).
     armed_delete: Option<ChannelId>,
+    /// Group whose leave button was clicked once (click again to confirm).
+    armed_leave: Option<String>,
+    /// Time of the frame being drawn; animations are evaluated at it.
+    now: Instant,
+    started: Instant,
+    /// Everyone's speaking ring (us included), fading in and out.
+    rings: HashMap<PeerId, Animation<bool>>,
+    /// Our mic meter.
+    vu: vu::Ballistics,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
     Frame,
+    /// Next animation frame (speaking rings, the mic meter).
+    Animate,
     ToggleMute,
     ToggleDeafen,
     ShareClicked,
@@ -138,19 +160,21 @@ enum Message {
     Expand(PeerId),
     Volume(PeerId, f32),
     StreamVolume(f32),
-    JoinChannel(Option<ChannelRef>),
+    JoinChannel(ChannelRef),
+    Disconnect,
     NewChannel,
     NewChannelDraft(String),
     NewChannelSubmit,
     DeleteChannel(ChannelId),
     NameChanged(String),
     NameSubmit,
-    ConnectChanged(String),
-    ConnectSubmit,
+    OpenGroups,
+    SwitchGroup(String),
     GroupDraft(String),
     GroupJoin,
-    GroupNew,
-    GroupLeave,
+    GroupNameDraft(String),
+    GroupCreate,
+    LeaveGroup(String),
     CopyGroupCode,
     BrokerDraft(String),
     BrokerSubmit,
@@ -218,23 +242,29 @@ impl App {
                 devices: DeviceLists::default(),
                 name_draft,
                 group_draft: String::new(),
+                group_name_draft: String::new(),
                 broker_draft: String::new(),
-                connect_draft: String::new(),
                 toast: None,
                 fullscreen: false,
                 pointer_moved: Instant::now(),
                 logo: svg::Handle::from_memory(STU_BADGE),
                 new_channel: None,
                 armed_delete: None,
+                armed_leave: None,
+                now: Instant::now(),
+                started: Instant::now(),
+                rings: HashMap::new(),
+                vu: vu::Ballistics::default(),
             },
             window::latest().and_then(window::raw_id::<Message>).map(Message::WindowHandle),
         )
     }
 
     fn title(&self) -> String {
-        match self.current_channel() {
-            Some(c) => format!("discostu · {}", c.name),
-            None => "discostu".into(),
+        match (self.current_channel(), self.snap.internet.group_name.as_str()) {
+            (Some(c), _) => format!("discostu · {}", c.name),
+            (None, "") => "discostu".into(),
+            (None, group) => format!("discostu · {group}"),
         }
     }
 
@@ -243,8 +273,8 @@ impl App {
         self.snap.channels.iter().find(|c| c.at == at)
     }
 
-    /// Peers in `at` (`None` = lobby). Peers in a channel we can't see (its
-    /// host isn't connected to us) show in the lobby.
+    /// Peers in `at`; `None`: in no channel we know of (not in voice, or in
+    /// a channel the broker didn't tell us about).
     fn members(&self, at: Option<ChannelRef>) -> impl Iterator<Item = &PeerView> {
         self.snap.peers.iter().filter(move |p| {
             let theirs = p.channel.filter(|c| self.snap.channels.iter().any(|v| v.at == *c));
@@ -269,9 +299,56 @@ impl App {
                 _ => None,
             });
             Subscription::batch([tick, window::frames().map(|_| Message::Frame), escape])
+        } else if self.animating() {
+            Subscription::batch([tick, iced::time::every(ANIMATION_FRAME).map(|_| Message::Animate)])
         } else {
             tick
         }
+    }
+
+    /// Something on screen is moving: a ring fading or breathing, or the meter.
+    fn animating(&self) -> bool {
+        self.vu.is_moving() || self.rings.values().any(|r| r.value() || r.is_animating(self.now))
+    }
+
+    /// Advances the animations to now. The meter reads the mic level itself
+    /// (two atomic loads), not the 20 Hz snapshot, so it never steps.
+    fn animate(&mut self) {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.now).as_secs_f32().min(0.1);
+        self.now = now;
+        if let Some(e) = &self.engine {
+            let me = &self.snap.me;
+            let level = if me.muted || me.deafened { 0.0 } else { e.mic_level().0 };
+            self.vu.step(level, dt);
+        }
+    }
+
+    /// Points the speaking rings at who is speaking now.
+    fn update_rings(&mut self) {
+        let now = self.now;
+        let speaking: Vec<(PeerId, bool)> = std::iter::once((self.snap.me.id, self.snap.me.speaking))
+            .chain(self.snap.peers.iter().map(|p| (p.id, p.speaking)))
+            .collect();
+        self.rings.retain(|id, _| speaking.iter().any(|(s, _)| s == id));
+        for (id, on) in speaking {
+            self.rings
+                .entry(id)
+                .or_insert_with(|| Animation::new(false).duration(RING_FADE).easing(Easing::EaseOutCubic))
+                .go_mut(on, now);
+        }
+    }
+
+    /// How lit someone's speaking ring is (0..1), and the halo's breath (0..1).
+    fn glow(&self, id: PeerId) -> (f32, f32) {
+        let glow = self.rings.get(&id).map_or(0.0, |r| r.interpolate(0.0f32, 1.0, self.now));
+        let t = self.now.saturating_duration_since(self.started).as_secs_f32();
+        (glow, 0.5 + 0.5 * (t * PULSE_HZ * std::f32::consts::TAU).sin())
+    }
+
+    fn avatar(&self, id: PeerId, name: &str, size: f32) -> El<'_> {
+        let (glow, pulse) = self.glow(id);
+        avatar(id, name, size, glow, pulse)
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -291,6 +368,8 @@ impl App {
         match message {
             Message::Tick => {
                 self.refresh();
+                self.animate();
+                self.update_rings();
                 if let Some(n) = engine.take_notice() {
                     self.toast(n);
                 }
@@ -307,7 +386,7 @@ impl App {
                     return self.update(Message::ToggleFullscreen);
                 }
             }
-            Message::Frame => {}
+            Message::Frame | Message::Animate => self.animate(),
             Message::ToggleMute => {
                 let me = &self.snap.me;
                 if me.deafened {
@@ -399,9 +478,13 @@ impl App {
             }
             Message::JoinChannel(to) => {
                 self.armed_delete = None;
-                if let Err(e) = engine.join(to) {
+                if let Err(e) = engine.join(Some(to)) {
                     self.toast(e);
                 }
+                self.refresh();
+            }
+            Message::Disconnect => {
+                engine.disconnect();
                 self.refresh();
             }
             Message::NewChannel => {
@@ -433,26 +516,50 @@ impl App {
                 engine.set_name(self.name_draft.clone());
                 self.refresh();
             }
+            Message::OpenGroups => {
+                self.overlay = Overlay::Groups;
+                self.group_draft.clear();
+                self.group_name_draft.clear();
+                return iced::widget::operation::focus(GROUP_NAME_INPUT);
+            }
+            Message::SwitchGroup(code) => {
+                self.armed_leave = None;
+                self.armed_delete = None;
+                self.new_channel = None;
+                engine.switch_group(Some(&code));
+                self.refresh();
+            }
             Message::GroupDraft(s) => self.group_draft = s,
-            Message::GroupJoin => {
-                let code = std::mem::take(&mut self.group_draft);
-                if discostu_proto::identity::normalize(&code).len() < 8 {
-                    self.toast("That doesn't look like a group code");
-                } else {
-                    engine.set_group_code(&code);
-                    self.toast("Joined the group. Friends in it will show up as they come online.");
+            Message::GroupJoin => match engine.join_group(&self.group_draft) {
+                Ok(()) => {
+                    self.overlay = Overlay::None;
+                    self.group_draft.clear();
+                    self.toast("Joined. Friends in the group show up as they come online.");
                     self.refresh();
                 }
-            }
-            Message::GroupNew => {
-                engine.new_group();
-                self.refresh();
-                self.toast("New group made. Copy its code and send it to your friends.");
-            }
-            Message::GroupLeave => {
-                engine.set_group_code("");
-                self.refresh();
-                self.toast("Left the group: LAN only now");
+                Err(e) => self.toast(format!("Couldn't join: {e}")),
+            },
+            Message::GroupNameDraft(s) => self.group_name_draft = s,
+            Message::GroupCreate => match engine.create_group(&self.group_name_draft) {
+                Ok(code) => {
+                    self.overlay = Overlay::None;
+                    self.group_name_draft.clear();
+                    self.toast(format!("Group made. Send friends its code: {code}"));
+                    self.refresh();
+                }
+                Err(e) => self.toast(format!("Couldn't make the group: {e}")),
+            },
+            Message::LeaveGroup(code) => {
+                let name = self.snap.groups.iter().find(|g| g.code == code).map(|g| g.name.clone()).unwrap_or_default();
+                if self.armed_leave.as_ref() == Some(&code) {
+                    self.armed_leave = None;
+                    engine.leave_group(&code);
+                    self.toast(format!("Left {name}. Its code brings you back."));
+                    self.refresh();
+                } else {
+                    self.armed_leave = Some(code);
+                    self.toast(format!("Click again to leave {name}"));
+                }
             }
             Message::CopyGroupCode => {
                 self.toast("Group code copied");
@@ -466,16 +573,6 @@ impl App {
             Message::ForgetBrokerKey => {
                 engine.forget_broker_key();
                 self.toast("Forgot the broker's key: the next one it shows will be trusted");
-            }
-            Message::ConnectChanged(s) => self.connect_draft = s,
-            Message::ConnectSubmit => {
-                let target = std::mem::take(&mut self.connect_draft);
-                if !target.trim().is_empty() {
-                    match engine.connect_manual(&target) {
-                        Ok(()) => self.toast(format!("Connecting to {}…", target.trim())),
-                        Err(e) => self.toast(format!("{}: {e}", target.trim())),
-                    }
-                }
             }
             Message::Driver(d) => {
                 if d != spec.driver {
@@ -591,7 +688,7 @@ impl App {
         let body: El = if watching && self.fullscreen {
             self.stage()
         } else {
-            row![self.sidebar(), self.stage()].into()
+            row![self.rail(), self.sidebar(), self.stage()].into()
         };
 
         let backdrop = if watching && self.fullscreen { theme::fullscreen } else { theme::app };
@@ -599,6 +696,7 @@ impl App {
         match self.overlay {
             Overlay::Settings => layers.push(self.modal(self.settings(), 600.0)),
             Overlay::SharePicker => layers.push(self.modal(self.share_picker(), 720.0)),
+            Overlay::Groups => layers.push(self.modal(self.groups_dialog(), 480.0)),
             Overlay::None => {}
         }
         if let Some((msg, _)) = &self.toast {
@@ -631,56 +729,160 @@ impl App {
         .into()
     }
 
+    // --- group rail ---
+
+    /// Our groups, one button each, plus "add a group".
+    fn rail(&self) -> El<'_> {
+        let tip = |label: String| container(text(label).size(13)).padding([6, 10]).style(theme::dock);
+        let mut groups = column![].spacing(10).align_x(Alignment::Center);
+        for g in &self.snap.groups {
+            let button = button(
+                container(text(initials(&g.name)).size(15).font(BOLD))
+                    .width(46)
+                    .height(46)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(theme::group_button(g.active, group_color(&g.code)))
+            .on_press_maybe((!g.active).then(|| Message::SwitchGroup(g.code.clone())));
+            let marker: El = if g.active {
+                container(Space::new()).width(4).height(36).style(theme::rail_marker).into()
+            } else {
+                Space::new().width(4).into()
+            };
+            groups = groups.push(
+                row![marker, tooltip(button, tip(g.name.clone()), tooltip::Position::Right).gap(10), Space::new().width(4)]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            );
+        }
+        let add = tooltip(
+            button(
+                container(icon(Icon::Plus, 20.0, GREEN)).width(46).height(46).align_x(Alignment::Center).align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(theme::group_add)
+            .on_press(Message::OpenGroups),
+            tip("Make or join a group".into()),
+            tooltip::Position::Right,
+        )
+        .gap(10);
+
+        container(
+            column![
+                container(svg(self.logo.clone()).width(42).height(42)).style(theme::stu_badge),
+                container(Space::new()).width(32).height(1).style(theme::divider),
+                scrollable(groups).height(Length::Shrink),
+                add,
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .width(76)
+        .height(Length::Fill)
+        .padding([14, 0])
+        .style(theme::rail)
+        .into()
+    }
+
     // --- sidebar ---
 
     fn sidebar(&self) -> El<'_> {
-        let header = row![
-            container(svg(self.logo.clone()).width(34).height(34)).style(theme::stu_badge),
-            column![
-                text("discostu").size(17).font(BOLD),
-                text("Disco Stu doesn't advertise").size(11).color(FAINT),
+        let internet = &self.snap.internet;
+        let active = self.snap.groups.iter().find(|g| g.active);
+        let header: El = match active {
+            Some(g) => {
+                let armed = self.armed_leave.as_ref() == Some(&g.code);
+                let tip = |label: &'static str| container(text(label).size(12)).padding([5, 9]).style(theme::dock);
+                row![
+                    column![
+                        text(g.name.clone()).size(17).font(BOLD).wrapping(text::Wrapping::None),
+                        text(internet.group_code.clone()).size(11).font(Font::MONOSPACE).color(FAINT),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    tooltip(
+                        button(icon(Icon::Copy, 14.0, MUTED)).padding(6).style(theme::ghost).on_press(Message::CopyGroupCode),
+                        tip("Copy the code for friends"),
+                        tooltip::Position::Bottom,
+                    )
+                    .gap(4),
+                    tooltip(
+                        button(icon(Icon::LogOut, 14.0, if armed { RED } else { MUTED }))
+                            .padding(6)
+                            .style(theme::ghost)
+                            .on_press(Message::LeaveGroup(g.code.clone())),
+                        tip("Leave the group"),
+                        tooltip::Position::Bottom,
+                    )
+                    .gap(4),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center)
+                .into()
+            }
+            None => column![
+                text("No group yet").size(17).font(BOLD),
+                text("Make one, or join with a friend's code").size(11).color(FAINT),
             ]
-            .spacing(1),
-        ]
-        .spacing(11)
-        .align_y(Alignment::Center);
-
-        let label = row![
-            text("CHANNELS").size(11).font(SEMIBOLD).color(FAINT).width(Length::Fill),
-            tooltip(
-                button(icon(if self.new_channel.is_some() { Icon::Close } else { Icon::Plus }, 14.0, MUTED))
-                    .padding(4)
-                    .style(theme::ghost)
-                    .on_press(Message::NewChannel),
-                container(text("New channel").size(12)).padding([5, 9]).style(theme::dock),
-                tooltip::Position::Bottom,
-            )
-            .gap(6),
-        ]
-        .align_y(Alignment::Center);
+            .spacing(2)
+            .into(),
+        };
 
         let mut list = column![].spacing(4);
-        if let Some(draft) = &self.new_channel {
+        if active.is_some() {
             list = list.push(
-                text_input("Channel name, then Enter", draft)
-                    .id(NEW_CHANNEL_INPUT)
-                    .on_input(Message::NewChannelDraft)
-                    .on_submit(Message::NewChannelSubmit)
-                    .padding([8, 12])
-                    .size(13)
-                    .style(theme::input),
+                row![
+                    text("CHANNELS").size(11).font(SEMIBOLD).color(FAINT).width(Length::Fill),
+                    tooltip(
+                        button(icon(if self.new_channel.is_some() { Icon::Close } else { Icon::Plus }, 14.0, MUTED))
+                            .padding(4)
+                            .style(theme::ghost)
+                            .on_press(Message::NewChannel),
+                        container(text("New channel").size(12)).padding([5, 9]).style(theme::dock),
+                        tooltip::Position::Bottom,
+                    )
+                    .gap(6),
+                ]
+                .align_y(Alignment::Center),
             );
-        }
-        list = list.push(self.channel_block(None, "Lobby", None, false));
-        for c in &self.snap.channels {
-            let host = if c.mine { "made by you".to_string() } else { format!("made by {}", c.host) };
-            list = list.push(self.channel_block(Some(c.at), &c.name, Some(host), c.mine));
-        }
-        let internet = &self.snap.internet;
-        if internet.group_code.is_empty() && self.snap.channels.is_empty() {
+            if let Some(draft) = &self.new_channel {
+                list = list.push(
+                    text_input("Channel name, then Enter", draft)
+                        .id(NEW_CHANNEL_INPUT)
+                        .on_input(Message::NewChannelDraft)
+                        .on_submit(Message::NewChannelSubmit)
+                        .padding([8, 12])
+                        .size(13)
+                        .style(theme::input),
+                );
+            }
+            for c in &self.snap.channels {
+                let host = if c.mine { "made by you".to_string() } else { format!("made by {}", c.host) };
+                list = list.push(self.channel_block(c.at, &c.name, host, c.mine));
+            }
+            if self.snap.channels.is_empty() && self.new_channel.is_none() {
+                list = list.push(
+                    container(text("No channels yet. Make one with +.").size(12).color(FAINT)).padding([6, 10]),
+                );
+            }
+            let idle: Vec<&PeerView> = self.members(None).collect();
+            if !idle.is_empty() {
+                list = list.push(Space::new().height(8));
+                list = list.push(text(format!("ONLINE · {}", idle.len())).size(11).font(SEMIBOLD).color(FAINT));
+                for p in idle {
+                    list = list.push(self.peer_row(p));
+                }
+            }
+        } else {
             list = list.push(
-                container(text("Channels and friends outside this network need a group: Settings → Internet.").size(11).color(FAINT))
-                    .padding([6, 10]),
+                container(
+                    text("Groups are how friends find each other. Use + on the left to make one or join one.")
+                        .size(12)
+                        .color(FAINT),
+                )
+                .padding([6, 4]),
             );
         }
         if !internet.waiting.is_empty() {
@@ -698,7 +900,10 @@ impl App {
         container(
             column![header]
                 .extend(self.update_button())
-                .extend([Space::new().height(8).into(), label.into(), scrollable(list).height(Length::Fill).into(), self.me_card()])
+                .push(Space::new().height(4))
+                .push(scrollable(list).height(Length::Fill))
+                .extend(self.voice_panel())
+                .push(self.me_card())
                 .spacing(10)
                 .padding(16),
         )
@@ -722,17 +927,17 @@ impl App {
     }
 
     /// A channel header (click to join) with its members underneath.
-    fn channel_block<'a>(&'a self, at: Option<ChannelRef>, name: &str, host: Option<String>, mine: bool) -> El<'a> {
-        let current = self.snap.channel == at;
-        let mut title = column![text(name.to_string()).size(14).font(SEMIBOLD)].spacing(1);
-        if let Some(h) = host {
-            title = title.push(text(h).size(11).color(if mine { GOLD } else { FAINT }));
-        }
-        let glyph = if at.is_some() { Icon::Music } else { Icon::Users };
-        let mut head = row![icon(glyph, 15.0, if current { PINK } else { MUTED }), title.width(Length::Fill)]
+    fn channel_block<'a>(&'a self, at: ChannelRef, name: &str, host: String, mine: bool) -> El<'a> {
+        let current = self.snap.channel == Some(at);
+        let title = column![
+            text(name.to_string()).size(14).font(SEMIBOLD),
+            text(host).size(11).color(if mine { GOLD } else { FAINT }),
+        ]
+        .spacing(1);
+        let mut head = row![icon(Icon::Music, 15.0, if current { PINK } else { MUTED }), title.width(Length::Fill)]
             .spacing(10)
             .align_y(Alignment::Center);
-        if let (Some(at), true) = (at, mine) {
+        if mine {
             let armed = self.armed_delete == Some(at.id);
             head = head.push(
                 button(icon(Icon::Trash, 13.0, if armed { RED } else { FAINT }))
@@ -753,7 +958,7 @@ impl App {
             members = members.push(
                 container(
                     row![
-                        avatar(me.id, &me.name, 34.0, me.speaking.then_some(GREEN)),
+                        self.avatar(me.id, &me.name, 34.0),
                         column![text(me.name.clone()).size(14).font(SEMIBOLD), text("you").size(12).color(FAINT)]
                             .spacing(3),
                     ]
@@ -763,7 +968,7 @@ impl App {
                 .padding([8, 10]),
             );
         }
-        for p in self.members(at) {
+        for p in self.members(Some(at)) {
             members = members.push(self.peer_row(p));
         }
         column![head, members].spacing(2).into()
@@ -771,7 +976,6 @@ impl App {
 
     fn peer_row<'a>(&'a self, p: &'a PeerView) -> El<'a> {
         let expanded = self.expanded == Some(p.id);
-        let ring = p.speaking.then_some(GREEN);
         let mut subtitle = row![].spacing(6).align_y(Alignment::Center);
         if p.sharing.is_some() {
             subtitle = subtitle.push(live_badge());
@@ -788,7 +992,7 @@ impl App {
 
         let main = button(
             row![
-                avatar(p.id, &p.name, 34.0, ring),
+                self.avatar(p.id, &p.name, 34.0),
                 column![text(p.name.clone()).size(14).font(SEMIBOLD), subtitle].spacing(3),
             ]
             .spacing(11)
@@ -842,6 +1046,38 @@ impl App {
         column![main, details].into()
     }
 
+    /// "Voice connected" with a disconnect button, while we're in a channel.
+    fn voice_panel(&self) -> Option<El<'_>> {
+        self.snap.channel?;
+        let name = self.current_channel().map_or_else(|| "a channel".to_string(), |c| c.name.clone());
+        Some(
+            container(
+                row![
+                    column![
+                        text("Voice connected").size(13).font(SEMIBOLD).color(GREEN),
+                        text(name).size(12).color(MUTED).wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    tooltip(
+                        button(icon(Icon::PhoneOff, 16.0, RED))
+                            .padding(9)
+                            .style(theme::dock_button(Tone::Danger))
+                            .on_press(Message::Disconnect),
+                        container(text("Disconnect").size(12)).padding([5, 9]).style(theme::dock),
+                        tooltip::Position::Top,
+                    )
+                    .gap(6),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 12])
+            .style(theme::voice_panel)
+            .into(),
+        )
+    }
+
     fn me_card(&self) -> El<'_> {
         let me = &self.snap.me;
         let status = if me.deafened {
@@ -850,18 +1086,18 @@ impl App {
             "Muted"
         } else if me.sharing.is_some() {
             "Sharing screen"
+        } else if self.snap.channel.is_some() {
+            "In voice"
         } else {
-            "Connected"
+            "Not in a channel"
         };
         let status_color = if me.deafened || me.muted { RED } else { MUTED };
-        let level = level_norm(me.level);
-        let meter_color = if me.speaking { GREEN } else { alpha(TEXT, 0.35) };
         let progress = me.profile_progress;
 
         container(
             column![
                 row![
-                    avatar(me.id, &me.name, 36.0, me.speaking.then_some(GREEN)),
+                    self.avatar(me.id, &me.name, 36.0),
                     column![
                         text(me.name.clone()).size(14).font(SEMIBOLD),
                         text(status).size(12).color(status_color),
@@ -870,7 +1106,7 @@ impl App {
                 ]
                 .spacing(11)
                 .align_y(Alignment::Center),
-                meter(if me.muted || me.deafened { 0.0 } else { level }, meter_color),
+                self.mic_meter(-60.0, -6.0),
                 row![
                     text("Voice profile").size(11).color(FAINT).width(Length::Fill),
                     text(if progress >= 1.0 { "learned".to_string() } else { format!("{:.0}%", progress * 100.0) })
@@ -886,6 +1122,14 @@ impl App {
         .into()
     }
 
+    /// Our mic, animated, from `lo_db` to `hi_db`.
+    fn mic_meter(&self, lo_db: f32, hi_db: f32) -> El<'_> {
+        canvas(vu::Meter { level: self.vu, lo_db, hi_db, live: self.snap.me.speaking })
+            .width(Length::Fill)
+            .height(6)
+            .into()
+    }
+
     // --- stage ---
 
     /// Fullscreen controls (title bar, dock, cursor) after recent mouse movement.
@@ -896,8 +1140,8 @@ impl App {
     fn stage(&self) -> El<'_> {
         let content: El = match (&self.sink, self.snap.watching) {
             (Some(sink), Some(id)) => self.video_stage(sink.clone(), id),
-            _ if self.snap.peers.is_empty() => self.empty_stage(),
-            _ => self.room_stage(),
+            _ if self.snap.channel.is_some() => self.room_stage(),
+            _ => self.idle_stage(),
         };
         let visible = self.controls_visible();
         let mut layers = vec![content];
@@ -954,6 +1198,9 @@ impl App {
         let settings = btn(Icon::Sliders, Tone::Normal, TEXT, "Settings", Message::OpenSettings);
 
         let mut items = row![mic, deafen, share, settings].spacing(10).align_y(Alignment::Center);
+        if self.snap.channel.is_some() {
+            items = items.push(btn(Icon::PhoneOff, Tone::Danger, RED, "Disconnect", Message::Disconnect));
+        }
         if let Some(h) = &me.share {
             let audio = if h.audio { " · audio" } else { "" };
             items = items.push(
@@ -966,60 +1213,60 @@ impl App {
         container(items).padding(8).style(theme::dock).into()
     }
 
-    fn empty_stage(&self) -> El<'_> {
-        let addrs = if self.snap.addresses.is_empty() {
-            "no network".to_string()
+    /// Not in a channel: what to do next (make or join a group, pick a channel).
+    fn idle_stage(&self) -> El<'_> {
+        let has_group = !self.snap.internet.group_code.is_empty();
+        let online = self.snap.peers.len();
+        let (title, lines): (&str, Vec<String>) = if !has_group {
+            (
+                "Nobody's on the dance floor yet",
+                vec![
+                    "Make a group and send its code to your friends,".into(),
+                    "or paste the code a friend sent you.".into(),
+                ],
+            )
+        } else if self.snap.channels.is_empty() {
+            ("You're not in a channel", vec!["Make one with + in the sidebar and friends can join you there.".into()])
         } else {
-            self.snap.addresses.join("   ")
+            let who = match online {
+                0 => "Nobody else from the group is online.".to_string(),
+                1 => "1 friend is online.".to_string(),
+                n => format!("{n} friends are online."),
+            };
+            ("You're not in a channel", vec!["Pick one in the sidebar to start talking.".into(), who])
         };
-        center(
-            column![
-                container(svg(self.logo.clone()).width(112).height(112)).style(theme::stu_badge),
-                Space::new().height(4),
-                text("Nobody's on the dance floor yet").size(22).font(BOLD),
-                text("Anyone running discostu on this LAN shows up here automatically.").size(14).color(MUTED),
-                text("Friends elsewhere: share a group code in Settings → Internet.").size(13).color(MUTED),
-                Space::new().height(6),
-                text(format!("You're reachable at  {addrs}")).size(13).color(FAINT),
-                row![
-                    text_input("Or connect by address — 192.168.1.20", &self.connect_draft)
-                        .on_input(Message::ConnectChanged)
-                        .on_submit(Message::ConnectSubmit)
-                        .padding([10, 14])
-                        .size(14)
-                        .width(320)
-                        .style(theme::input),
-                    button(text("Connect").size(14)).padding([10, 16]).style(theme::primary).on_press(Message::ConnectSubmit),
-                ]
-                .spacing(8),
-            ]
-            .spacing(10)
-            .align_x(Alignment::Center),
-        )
-        .padding(iced::Padding { bottom: 90.0, ..iced::Padding::ZERO })
-        .into()
+        let mut col = column![
+            container(svg(self.logo.clone()).width(112).height(112)).style(theme::stu_badge),
+            Space::new().height(4),
+            text(title).size(22).font(BOLD),
+        ]
+        .spacing(10)
+        .align_x(Alignment::Center);
+        for l in lines {
+            col = col.push(text(l).size(14).color(MUTED));
+        }
+        if !has_group {
+            col = col.push(Space::new().height(6)).push(
+                button(text("Make or join a group").size(14)).padding([10, 18]).style(theme::primary).on_press(Message::OpenGroups),
+            );
+        }
+        center(col).padding(iced::Padding { bottom: 90.0, ..iced::Padding::ZERO }).into()
     }
 
     fn room_stage(&self) -> El<'_> {
         let me = &self.snap.me;
-        let mut tiles: Vec<El> = vec![participant(
-            me.id,
-            &me.name,
-            "You",
-            me.speaking,
-            me.muted || me.deafened,
-            false,
-            None,
-        )];
+        let (glow, pulse) = self.glow(me.id);
+        let mut tiles: Vec<El> = vec![participant(me.id, &me.name, "You", glow, pulse, me.muted || me.deafened, false, None)];
         for p in self.members(self.snap.channel) {
             let sub = if p.colocated { "in this room".to_string() } else { latency(p.rtt_us) };
             let watch = p.sharing.is_some().then_some(Message::Watch(p.id));
-            tiles.push(participant(p.id, &p.name, &sub, p.speaking, p.muted || p.deafened, p.sharing.is_some(), watch));
+            let (glow, pulse) = self.glow(p.id);
+            tiles.push(participant(p.id, &p.name, &sub, glow, pulse, p.muted || p.deafened, p.sharing.is_some(), watch));
         }
         let alone = tiles.len() == 1;
         let (name, host) = match self.current_channel() {
-            Some(c) => (c.name.clone(), if c.mine { "your channel".to_string() } else { format!("hosted by {}", c.host) }),
-            None => ("Lobby".to_string(), "everyone who isn't in a channel".to_string()),
+            Some(c) => (c.name.clone(), if c.mine { "your channel".to_string() } else { format!("made by {}", c.host) }),
+            None => ("Joining…".to_string(), String::new()),
         };
         let mut body = column![
             column![text(name).size(26).font(BOLD), text(host).size(13).color(MUTED)]
@@ -1030,7 +1277,7 @@ impl App {
         .spacing(28)
         .align_x(Alignment::Center);
         if alone {
-            body = body.push(text("Nobody else here yet. Friends join from the sidebar.").size(13).color(FAINT));
+            body = body.push(text("Nobody else here yet. Friends join from their sidebar.").size(13).color(FAINT));
         }
         container(body)
             .width(Length::Fill)
@@ -1340,7 +1587,6 @@ impl App {
             col = col.push(text(e.clone()).size(12).color(RED));
         }
         let gain = self.snap.mic_gain_db;
-        let level_db = 20.0 * self.snap.me.level.max(1e-6).log10();
         col = col.push(labeled(
             "Mic gain",
             row![
@@ -1351,7 +1597,7 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
         ));
-        col = col.push(labeled("Your level", meter((level_db + 60.0) / 60.0, if level_db > -3.0 { AMBER } else { GREEN })));
+        col = col.push(labeled("Your level", self.mic_meter(-60.0, 0.0)));
         col = col.push(
             text("Friends say you're quiet? Turn this up until normal talking fills about half the bar. It's fixed: nothing adjusts it behind your back.")
                 .size(11)
@@ -1452,32 +1698,7 @@ impl App {
         ]
         .spacing(12);
 
-        let internet = self.internet_settings();
-
-        let saved = self.engine.as_ref().map(|e| e.manual_peers()).unwrap_or_default();
-        let network = column![
-            section("Network"),
-            text(format!(
-                "Reachable at {}",
-                if s.addresses.is_empty() { "—".into() } else { s.addresses.join(", ") }
-            ))
-            .size(13)
-            .color(MUTED),
-            row![
-                text_input("Connect by address (host or host:port)", &self.connect_draft)
-                    .on_input(Message::ConnectChanged)
-                    .on_submit(Message::ConnectSubmit)
-                    .padding([8, 12])
-                    .size(14)
-                    .style(theme::input),
-                button(icon(Icon::Plus, 16.0, Color::WHITE)).padding(9).style(theme::primary).on_press(Message::ConnectSubmit),
-            ]
-            .spacing(8),
-            text(if saved.is_empty() { String::new() } else { format!("Always dialing: {}", saved.join(", ")) })
-                .size(11)
-                .color(FAINT),
-        ]
-        .spacing(10);
+        let connection = self.connection_settings();
 
         let name = column![
             section("Profile"),
@@ -1498,7 +1719,7 @@ impl App {
                 button(icon(Icon::Close, 16.0, MUTED)).padding(6).style(theme::ghost).on_press(Message::CloseOverlay),
             ]
             .align_y(Alignment::Center),
-            scrollable(column![name, audio, voice, internet, network, budget].spacing(26).padding(iced::Padding {
+            scrollable(column![name, audio, voice, connection, budget].spacing(26).padding(iced::Padding {
                 right: 12.0,
                 ..iced::Padding::ZERO
             }))
@@ -1568,65 +1789,23 @@ impl App {
         .into()
     }
 
-    /// Friends group and broker: how people outside this LAN find us.
-    fn internet_settings(&self) -> El<'_> {
+    /// The broker and how reachable we are. (Groups live in the sidebar.)
+    fn connection_settings(&self) -> El<'_> {
         let i = &self.snap.internet;
-        let mut col = column![section("Internet")].spacing(10);
-        if i.group_code.is_empty() {
-            col = col.push(
-                text(
-                    "To talk with friends outside this network, start a group and send them its code, \
-                     or paste the code a friend sent you. Channels live in the group too.",
-                )
-                .size(13)
-                .color(MUTED),
-            );
-            col = col.push(
-                row![
-                    text_input("Paste a group code", &self.group_draft)
-                        .on_input(Message::GroupDraft)
-                        .on_submit(Message::GroupJoin)
-                        .padding([8, 12])
-                        .size(14)
-                        .style(theme::input),
-                    button(text("Join").size(13)).padding([8, 14]).style(theme::primary).on_press(Message::GroupJoin),
-                    button(text("New group").size(13)).padding([8, 14]).style(theme::ghost).on_press(Message::GroupNew),
-                ]
+        let mut col = column![section("Connection")].spacing(10);
+        let (dot, status) = match &i.status {
+            BrokerStatus::Off if i.broker.trim().is_empty() => (FAINT, "Broker off: nobody can find you".to_string()),
+            BrokerStatus::Off => (FAINT, "Not connected: make or join a group first".to_string()),
+            BrokerStatus::Connecting => (GOLD, "Connecting to the broker…".to_string()),
+            BrokerStatus::Connected { observed } => (GREEN, format!("Online. The internet sees you at {observed}.")),
+            BrokerStatus::Failed(e) => (RED, e.clone()),
+        };
+        col = col.push(
+            row![container(Space::new()).width(8).height(8).style(move |_| theme::dot(dot)), text(status).size(13).color(MUTED)]
                 .spacing(8)
                 .align_y(Alignment::Center),
-            );
-        } else {
-            col = col.push(
-                container(
-                    column![
-                        row![
-                            text("Group code").size(12).color(FAINT).width(Length::Fill),
-                            button(text("Copy").size(12)).padding([4, 10]).style(theme::ghost).on_press(Message::CopyGroupCode),
-                            button(text("Leave").size(12)).padding([4, 10]).style(theme::ghost).on_press(Message::GroupLeave),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                        text(i.group_code.clone()).size(22).font(iced::Font::MONOSPACE).color(GOLD),
-                        text("Anyone with this code can join the group: send it only to friends.").size(11).color(FAINT),
-                    ]
-                    .spacing(6),
-                )
-                .padding(14)
-                .style(theme::card),
-            );
-            let (dot, status) = match &i.status {
-                BrokerStatus::Off => (FAINT, "Broker off: LAN only".to_string()),
-                BrokerStatus::Connecting => (GOLD, "Connecting to the broker…".to_string()),
-                BrokerStatus::Connected { observed } => {
-                    (GREEN, format!("Online. The internet sees you at {observed}."))
-                }
-                BrokerStatus::Failed(e) => (RED, e.clone()),
-            };
-            col = col.push(
-                row![container(Space::new()).width(8).height(8).style(move |_| theme::dot(dot)), text(status).size(13).color(MUTED)]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-            );
+        );
+        if !i.group_code.is_empty() {
             let upnp = match &i.portmap {
                 PortMap::Trying => "Router port mapping: asking the router…".to_string(),
                 PortMap::Mapped { addr, via } => format!("Router port mapping: open at {addr} ({via}), friends can always reach you."),
@@ -1673,6 +1852,64 @@ impl App {
             .into()
     }
 
+    /// Make a group (with a name) or join one with a code.
+    fn groups_dialog(&self) -> El<'_> {
+        let create = container(
+            column![
+                text("Make a group").size(15).font(SEMIBOLD),
+                text("Give it a name. You'll get a code to send to your friends.").size(12).color(MUTED),
+                row![
+                    text_input("Group name", &self.group_name_draft)
+                        .id(GROUP_NAME_INPUT)
+                        .on_input(Message::GroupNameDraft)
+                        .on_submit(Message::GroupCreate)
+                        .padding([8, 12])
+                        .size(14)
+                        .style(theme::input),
+                    button(text("Make").size(13)).padding([8, 16]).style(theme::primary).on_press(Message::GroupCreate),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .style(theme::card);
+        let join = container(
+            column![
+                text("Join a friend's group").size(15).font(SEMIBOLD),
+                text("Paste the code they sent you.").size(12).color(MUTED),
+                row![
+                    text_input("XXXX-XXXX-XXXX-XXXX", &self.group_draft)
+                        .on_input(Message::GroupDraft)
+                        .on_submit(Message::GroupJoin)
+                        .padding([8, 12])
+                        .size(14)
+                        .font(Font::MONOSPACE)
+                        .style(theme::input),
+                    button(text("Join").size(13)).padding([8, 16]).style(theme::primary).on_press(Message::GroupJoin),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .style(theme::card);
+        column![
+            row![
+                text("Groups").size(20).font(BOLD).width(Length::Fill),
+                button(icon(Icon::Close, 16.0, MUTED)).padding(6).style(theme::ghost).on_press(Message::CloseOverlay),
+            ]
+            .align_y(Alignment::Center),
+            create,
+            join,
+            text("Anyone with a group's code can join it: send it only to friends.").size(11).color(FAINT),
+        ]
+        .spacing(14)
+        .into()
+    }
+
     fn latency_budget(&self) -> El<'_> {
         let d = &self.snap.devices;
         let ms = |frames: usize, rate: u32| (frames > 0).then(|| frames as f32 * 1000.0 / rate.max(1) as f32);
@@ -1710,22 +1947,36 @@ impl App {
 
 // --- small components -----------------------------------------------------
 
-fn avatar<'a>(id: u64, name: &str, size: f32, ring: Option<Color>) -> El<'a> {
+/// `glow`, `pulse`: the speaking ring, see [`App::glow`].
+fn avatar<'a>(id: u64, name: &str, size: f32, glow: f32, pulse: f32) -> El<'a> {
     let initial = name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_else(|| "?".into());
     container(text(initial).size(size * 0.42).font(BOLD))
         .width(size)
         .height(size)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(theme::avatar(avatar_color(id), ring, size))
+        .style(theme::avatar(avatar_color(id), glow, pulse, size))
         .into()
 }
 
+/// Up to two letters for a group's button: "Disco Crew" → "DC".
+fn initials(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let letters: String = match words.as_slice() {
+        [] => "?".into(),
+        [one] => one.chars().take(2).collect(),
+        [first, .., last] => first.chars().take(1).chain(last.chars().take(1)).collect(),
+    };
+    letters.to_uppercase()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn participant<'a>(
     id: u64,
     name: &str,
     subtitle: &str,
-    speaking: bool,
+    glow: f32,
+    pulse: f32,
     silenced: bool,
     live: bool,
     on_press: Option<Message>,
@@ -1741,7 +1992,7 @@ fn participant<'a>(
 
     let body = container(
         column![
-            avatar(id, name, 76.0, speaking.then_some(GREEN)),
+            avatar(id, name, 76.0, glow, pulse),
             Space::new().height(4),
             text(name.to_string()).size(15).font(SEMIBOLD),
             status,
@@ -1753,7 +2004,7 @@ fn participant<'a>(
     .height(186)
     .align_x(Alignment::Center)
     .align_y(Alignment::Center)
-    .style(theme::tile(speaking));
+    .style(theme::tile(glow, pulse));
 
     match on_press {
         Some(msg) => mouse_area(body).on_press(msg).interaction(iced::mouse::Interaction::Pointer).into(),
@@ -1801,11 +2052,6 @@ fn switch_row<'a>(title: &'static str, note: String, on: bool, t: Toggle) -> El<
     .spacing(16)
     .align_y(Alignment::Center)
     .into()
-}
-
-fn level_norm(rms: f32) -> f32 {
-    let db = 20.0 * rms.max(1e-6).log10();
-    ((db + 60.0) / 54.0).clamp(0.0, 1.0)
 }
 
 fn latency(rtt_us: u64) -> String {

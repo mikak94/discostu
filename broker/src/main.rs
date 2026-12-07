@@ -3,15 +3,15 @@
 //! Each app keeps one QUIC connection here. The broker tells every member of
 //! a group who else is online and at which addresses (including the public
 //! address it sees them at, which is what lets two apps behind home routers
-//! punch through to each other), and it keeps the group's channels. Audio and
+//! punch through to each other), and it keeps the group's name and channels. Audio and
 //! video never pass through: peers connect to each other directly, or not
 //! at all.
 //!
 //! Configuration (environment):
 //! - `BROKER_BIND`: listen address, default `0.0.0.0:47900`. On Fly.io UDP
 //!   must bind `fly-global-services:47900`.
-//! - `BROKER_DATA`: directory for the identity key and the channel list,
-//!   default `./broker-data`.
+//! - `BROKER_DATA`: directory for the identity key and `groups.json` (each
+//!   group's name and channels), default `./broker-data`.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -25,6 +25,7 @@ use discostu_proto::broker::{
 use discostu_proto::identity::{Group, GroupId, Identity};
 use discostu_proto::tls;
 use discostu_proto::wire::{self, Channel, PeerId};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 const MAX_CONNECTIONS: usize = 2000;
@@ -42,7 +43,36 @@ struct Online {
 #[derive(Default)]
 struct GroupState {
     members: HashMap<PeerId, Online>,
+    /// Set by the first member to join with a name (the group's creator).
+    name: Option<String>,
     channels: Vec<ChannelEntry>,
+}
+
+impl GroupState {
+    /// Worth keeping when nobody is online.
+    fn is_kept(&self) -> bool {
+        self.name.is_some() || !self.channels.is_empty()
+    }
+}
+
+/// A group as kept on disk.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    channels: Vec<ChannelEntry>,
+}
+
+/// `groups.json`: group id (hex) → name and channels.
+fn parse_store(json: &[u8]) -> Option<HashMap<String, Stored>> {
+    serde_json::from_slice(json).ok()
+}
+
+/// `channels.json` from before groups had names: group id → channels.
+fn parse_legacy(json: &[u8]) -> Option<HashMap<String, Stored>> {
+    let old: HashMap<String, Vec<ChannelEntry>> = serde_json::from_slice(json).ok()?;
+    Some(old.into_iter().map(|(id, channels)| (id, Stored { name: None, channels })).collect())
 }
 
 struct Broker {
@@ -53,35 +83,38 @@ struct Broker {
 }
 
 impl Broker {
-    fn load(store: PathBuf) -> Self {
-        let saved: HashMap<String, Vec<ChannelEntry>> = std::fs::read(&store)
+    /// Reads `groups.json` in `data`, or the older `channels.json`.
+    fn load(data: &Path) -> Self {
+        let store = data.join("groups.json");
+        let saved = std::fs::read(&store)
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| parse_store(&b))
+            .or_else(|| std::fs::read(data.join("channels.json")).ok().and_then(|b| parse_legacy(&b)))
             .unwrap_or_default();
         let groups = saved
             .into_iter()
-            .filter_map(|(hex, channels)| {
-                Some((from_hex(&hex)?, GroupState { members: HashMap::new(), channels }))
+            .filter_map(|(hex, s)| {
+                Some((from_hex(&hex)?, GroupState { members: HashMap::new(), name: s.name, channels: s.channels }))
             })
             .collect();
         Self { groups, store, next_serial: 1, connections: 0 }
     }
 
     fn save(&self) {
-        let saved: HashMap<String, &Vec<ChannelEntry>> = self
+        let saved: HashMap<String, Stored> = self
             .groups
             .iter()
-            .filter(|(_, g)| !g.channels.is_empty())
-            .map(|(id, g)| (to_hex(id), &g.channels))
+            .filter(|(_, g)| g.is_kept())
+            .map(|(id, g)| (to_hex(id), Stored { name: g.name.clone(), channels: g.channels.clone() }))
             .collect();
         let tmp = self.store.with_extension("tmp");
         match serde_json::to_vec_pretty(&saved) {
             Ok(json) => {
                 if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &self.store)) {
-                    eprintln!("saving channels failed: {e}");
+                    eprintln!("saving groups failed: {e}");
                 }
             }
-            Err(e) => eprintln!("encoding channels failed: {e}"),
+            Err(e) => eprintln!("encoding groups failed: {e}"),
         }
     }
 
@@ -99,7 +132,7 @@ impl Broker {
             .collect();
         // Every channel, owner online or not: a sleeping PC mustn't empty a
         // channel everyone else is talking in.
-        let state = FromBroker::State { members, channels: g.channels.clone() };
+        let state = FromBroker::State { name: g.name.clone(), members, channels: g.channels.clone() };
         for m in g.members.values() {
             let _ = m.tx.send(state.clone());
         }
@@ -188,7 +221,7 @@ async fn serve(broker: Arc<Mutex<Broker>>, incoming: quinn::Incoming, open_group
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await else {
         return;
     };
-    let Some(ToBroker::Join { group, presence }) = wire::recv_msg(&mut recv, MAX_MESSAGE).await else { return };
+    let Some(ToBroker::Join { group, presence, name }) = wire::recv_msg(&mut recv, MAX_MESSAGE).await else { return };
     if group == open_group {
         let _ = wire::send_msg(&mut send, &FromBroker::Error("set a group code to use the internet".into())).await;
         let _ = send.finish();
@@ -211,6 +244,10 @@ async fn serve(broker: Arc<Mutex<Broker>>, incoming: quinn::Incoming, open_group
             conn.close(1u32.into(), b"group full");
             return;
         }
+        let named = g.name.is_none() && name.as_deref().map(clip).is_some_and(|n| !n.is_empty());
+        if named {
+            g.name = name.as_deref().map(clip);
+        }
         let online = Online { presence: sanitize(presence), observed, tx, serial, conn: conn.clone() };
         if let Some(old) = g.members.insert(me, online) {
             // Same identity reconnected (new network, restart): the old
@@ -218,6 +255,9 @@ async fn serve(broker: Arc<Mutex<Broker>>, incoming: quinn::Incoming, open_group
             old.conn.close(0u32.into(), b"replaced");
         }
         b.connections += 1;
+        if named {
+            b.save();
+        }
         b.broadcast(&group);
         serial
     };
@@ -251,7 +291,7 @@ async fn serve(broker: Arc<Mutex<Broker>>, incoming: quinn::Incoming, open_group
             g.members.remove(&me);
             println!("- {:016x} in {}", me, &to_hex(&group)[..8]);
         }
-        if g.members.is_empty() && g.channels.is_empty() {
+        if g.members.is_empty() && !g.is_kept() {
             b.groups.remove(&group);
         } else {
             b.broadcast(&group);
@@ -279,7 +319,7 @@ async fn main() {
     let endpoint = quinn::Endpoint::server(config, addr).expect("bind broker socket");
     println!("discostu broker on {addr}, fingerprint {}", identity.fingerprint());
 
-    let broker = Arc::new(Mutex::new(Broker::load(store_path(&data))));
+    let broker = Arc::new(Mutex::new(Broker::load(&data)));
     let open_group = Group::from_code("").id;
     loop {
         tokio::select! {
@@ -295,6 +335,24 @@ async fn main() {
     let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
 }
 
-fn store_path(data: &Path) -> PathBuf {
-    data.join("channels.json")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_channels_from_before_names() {
+        let old = br#"{"ab": [{"owner": 7, "channel": {"id": 1, "name": "jam"}}]}"#;
+        let groups = parse_legacy(old).unwrap();
+        assert_eq!(groups["ab"].name, None);
+        assert_eq!(groups["ab"].channels[0].channel.name, "jam");
+        assert!(parse_store(old).is_none(), "the old layout isn't mistaken for the new one");
+    }
+
+    #[test]
+    fn store_roundtrip() {
+        let mut m = HashMap::new();
+        m.insert("cd".to_string(), Stored { name: Some("friends".into()), channels: Vec::new() });
+        let json = serde_json::to_vec(&m).unwrap();
+        assert_eq!(parse_store(&json).unwrap(), m);
+    }
 }

@@ -1,7 +1,8 @@
 //! Broker client: one QUIC connection from the same endpoint (so the broker
 //! sees the same public address and port our peers will use), reconnecting
 //! with backoff. It learns who else in the group is online and dials them;
-//! it keeps the group's channel list current.
+//! it keeps the group's name and channel list current, and tells the broker
+//! when our presence changes.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -96,9 +97,8 @@ async fn session(engine: &Arc<Engine>, group: &Group, target: &str) -> Result<()
     }
 
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-    wire::send_msg(&mut send, &ToBroker::Join { group: group.id, presence: engine.presence() })
-        .await
-        .map_err(|e| e.to_string())?;
+    let join = ToBroker::Join { group: group.id, presence: engine.presence(), name: engine.group_name(group) };
+    wire::send_msg(&mut send, &join).await.map_err(|e| e.to_string())?;
     let (tx, mut outgoing) = mpsc::unbounded_channel();
     *engine.broker_tx.lock() = Some(tx.clone());
     for c in engine.take_legacy_channels() {
@@ -116,14 +116,15 @@ async fn session(engine: &Arc<Engine>, group: &Group, target: &str) -> Result<()
     });
 
     let mut redial = tokio::time::interval(REDIAL);
+    let mut status = engine.status_updates();
     let result = loop {
         tokio::select! {
             msg = incoming.recv() => match msg {
                 Some(FromBroker::Welcome { observed }) => {
                     engine.set_broker_status(BrokerStatus::Connected { observed: super::unmap(observed) });
                 }
-                Some(FromBroker::State { members, channels }) => {
-                    engine.on_broker_state(members, channels);
+                Some(FromBroker::State { name, members, channels }) => {
+                    engine.on_broker_state(group, name, members, channels);
                     dial_members(engine);
                 }
                 Some(FromBroker::Error(e)) => engine.notify(format!("Broker: {e}")),
@@ -146,6 +147,10 @@ async fn session(engine: &Arc<Engine>, group: &Group, target: &str) -> Result<()
                 engine.refresh_presence();
                 dial_members(engine);
             }
+            Ok(()) = status.changed() => {
+                status.borrow_and_update();
+                engine.refresh_presence();
+            }
             _ = engine.broker_changed.notified() => break Ok(()),
         }
     };
@@ -165,6 +170,6 @@ fn dial_members(engine: &Arc<Engine>) {
             continue;
         }
         let addrs: Vec<SocketAddr> = m.addrs.into_iter().filter(|a| a.is_ipv4() || engine.net.ipv6).collect();
-        quic::dial(engine, addrs, Some(m.id));
+        quic::dial(engine, addrs, m.id);
     }
 }

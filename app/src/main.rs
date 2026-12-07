@@ -1,10 +1,9 @@
-//! discostu — peer-to-peer voice chat and screen sharing, on a LAN or over
-//! the internet (a small broker introduces peers; media never passes it).
+//! discostu — peer-to-peer voice chat and screen sharing between friends
+//! (a small broker introduces peers; media never passes it).
 //!
 //! Threads (plain OS threads unless noted; the UI runs on iced's executor):
 //! - `net` (tokio)     QUIC endpoint: peer connections, voice datagrams,
 //!                     broker client, router port mapping
-//! - `net::discovery`  UDP broadcast beacons, finds peers on the LAN
 //! - `net::media`      clock pings
 //! - `audio` device    owns the cpal streams
 //! - `audio` dsp       2.5 ms tick: AEC, gate, voice profile, mixing, crosstalk cancel

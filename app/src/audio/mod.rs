@@ -272,7 +272,8 @@ impl AudioShared {
             last_packet_us: AtomicU64::new(0),
             last_stream_us: AtomicU64::new(0),
             stats: Mutex::new(JitterStats::default()),
-            in_channel: AtomicBool::new(true),
+            // Nobody shares our channel until `Engine::reroute` says so.
+            in_channel: AtomicBool::new(false),
             net: Mutex::new(NetStats::default()),
             stream_stats: Mutex::new(JitterStats::default()),
             stream_net: Mutex::new(NetStats::default()),

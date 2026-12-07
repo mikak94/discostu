@@ -2,7 +2,7 @@
 //!
 //! The broker is a meeting point, not a relay: it tells the members of a
 //! friends group where each other can be reached, and keeps the group's
-//! channels. One QUIC connection per app; the app opens one bidirectional
+//! name and channels. One QUIC connection per app; the app opens one bidirectional
 //! stream and sends [`ToBroker::Join`] first; every later change on either
 //! side is a framed message on that stream.
 
@@ -33,7 +33,9 @@ pub struct Presence {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ToBroker {
-    Join { group: GroupId, presence: Presence },
+    /// `name`: what to call the group if it has no name yet. Its creator
+    /// sends the name it chose; once set it sticks.
+    Join { group: GroupId, presence: Presence, name: Option<String> },
     Presence(Presence),
     /// Ids are chosen by the creator (random); a duplicate is ignored.
     CreateChannel(Channel),
@@ -61,8 +63,9 @@ pub enum FromBroker {
     /// After [`ToBroker::Join`]: the address the broker sees us at.
     Welcome { observed: SocketAddr },
     /// The whole group, sent again whenever anything in it changes.
+    /// `name`: `None` for groups made before groups had names.
     /// Every channel of the group: they last until their owner deletes them.
-    State { members: Vec<Member>, channels: Vec<ChannelEntry> },
+    State { name: Option<String>, members: Vec<Member>, channels: Vec<ChannelEntry> },
     /// Something was refused; the connection stays up.
     Error(String),
 }

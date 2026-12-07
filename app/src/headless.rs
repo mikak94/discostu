@@ -1,6 +1,7 @@
 //! `discostu --headless [--share | --share-window <title>] [--watch] [--seconds N]
 //!   [--create-channel <name>] [--join-any] [--diagnostics <after seconds>] [--stop-share-after <seconds>]
-//!   [--group <code> | --new-group | --no-group] [--broker <host[:port]> | --no-broker]`
+//!   [--group <code> | --new-group [name] | --no-group] [--broker <host[:port]> | --no-broker]
+//!   [--leave-after <seconds>]`
 //!
 //! Runs the engine without a window and prints a status line per second.
 //! Handy for diagnosing networks and for testing two instances on one
@@ -30,23 +31,32 @@ pub fn run(args: &[String]) {
     if flag("--no-broker") {
         engine.set_broker("");
     }
-    if let Some(code) = value("--group") {
-        engine.set_group_code(&code);
+    if let Some(code) = value("--group")
+        && let Err(e) = engine.join_group(&code)
+    {
+        println!("--group: {e}");
     }
     if flag("--new-group") {
-        println!("new group {}", engine.new_group());
+        let name = value("--new-group").filter(|n| !n.starts_with("--")).unwrap_or_else(|| "test group".into());
+        match engine.create_group(&name) {
+            Ok(code) => println!("new group {name}: {code}"),
+            Err(e) => println!("--new-group: {e}"),
+        }
     }
     if flag("--no-group") {
-        engine.set_group_code("");
+        engine.switch_group(None);
     }
     let snap = engine.snapshot();
     println!(
-        "discostu {} ({:016x}) udp {} · {} · group {} · broker {}",
+        "discostu {} ({:016x}) udp {} · group {} · broker {}",
         snap.me.name,
         engine.me,
         engine.net.port,
-        snap.addresses.join(", "),
-        if snap.internet.group_code.is_empty() { "-" } else { &snap.internet.group_code },
+        if snap.internet.group_code.is_empty() {
+            "-".to_string()
+        } else {
+            format!("{} ({})", snap.internet.group_name, snap.internet.group_code)
+        },
         if snap.internet.broker.is_empty() { "off" } else { &snap.internet.broker },
     );
     let mut create = value("--create-channel");
@@ -154,7 +164,7 @@ pub fn run(args: &[String]) {
             line += &format!(" | audio: {e}");
         }
         let channel_name = |at: Option<protocol::ChannelRef>| match at {
-            None => "lobby".to_string(),
+            None => "no channel".to_string(),
             Some(at) => s.channels.iter().find(|c| c.at == at).map_or("?".into(), |c| c.name.clone()),
         };
         line += &format!(" | in {}", channel_name(s.channel));
@@ -192,6 +202,10 @@ pub fn run(args: &[String]) {
                 Ok(()) => println!("joined {} (hosted by {})", c.name, c.host),
                 Err(e) => println!("join failed: {e}"),
             }
+        }
+        if value("--leave-after").and_then(|s| s.parse::<u64>().ok()) == Some(start.elapsed().as_secs()) {
+            engine.disconnect();
+            println!("left the channel");
         }
         if value("--stop-share-after").and_then(|s| s.parse::<u64>().ok()) == Some(start.elapsed().as_secs()) {
             engine.stop_share();
