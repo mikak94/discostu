@@ -25,7 +25,7 @@ use crate::net::portmap::PortMap;
 use crate::protocol::{BLOCK, ChannelId, ChannelRef, PeerId, SAMPLE_RATE};
 use crate::screen::{self, Source, VideoSink};
 use icons::{Icon, icon};
-use theme::{ACCENT, AMBER, FAINT, GOLD, GREEN, MUTED, PINK, RED, TEXT, Tone, alpha, avatar_color, group_color};
+use theme::{ACCENT, AMBER, BG, FAINT, GOLD, GREEN, MUTED, PINK, RED, TEXT, Tone, alpha, avatar_color, group_color};
 
 type El<'a> = Element<'a, Message>;
 
@@ -38,6 +38,8 @@ const APP_ICON: &[u8] = include_bytes!("../../assets/icon.png");
 const STU_BADGE: &[u8] = include_bytes!("../../assets/stu-badge.svg");
 const NEW_CHANNEL_INPUT: &str = "new-channel";
 const GROUP_NAME_INPUT: &str = "group-name";
+/// File types the soundpad takes.
+const SOUND_FILES: [&str; 9] = ["mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "mp4", "wave"];
 /// Redraw rate while something animates (otherwise the UI ticks at 20 Hz).
 const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 /// How long the speaking ring takes to appear or fade.
@@ -134,6 +136,17 @@ struct App {
     rings: HashMap<PeerId, Animation<bool>>,
     /// Our mic meter.
     vu: vu::Ballistics,
+    /// The soundpad panel is open, and in edit mode (rename and remove).
+    pad_open: bool,
+    pad_editing: bool,
+    /// Names being typed for our sounds in edit mode, by pad id.
+    pad_names: HashMap<String, String>,
+    /// A file is being read and measured.
+    pad_adding: bool,
+    /// The pad we pressed last (lit while our sound plays).
+    pad_last: Option<String>,
+    /// Our sound whose remove button was clicked once (click again to confirm).
+    armed_remove: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +216,17 @@ enum Message {
     WindowHandle(u64),
     /// Close and start the downloaded update.
     Restart,
+    TogglePad,
+    PlayPad(String),
+    StopPad,
+    PadVolume(f32),
+    AddPad,
+    PadPicked(Option<std::path::PathBuf>),
+    PadAdded(Result<String, String>),
+    EditPads,
+    PadNameDraft(String, String),
+    PadRename(String),
+    RemovePad(String),
 }
 
 /// Runs blocking backend work off the UI thread.
@@ -255,6 +279,12 @@ impl App {
                 started: Instant::now(),
                 rings: HashMap::new(),
                 vu: vu::Ballistics::default(),
+                pad_open: false,
+                pad_editing: false,
+                pad_names: HashMap::new(),
+                pad_adding: false,
+                pad_last: None,
+                armed_remove: None,
             },
             window::latest().and_then(window::raw_id::<Message>).map(Message::WindowHandle),
         )
@@ -650,6 +680,79 @@ impl App {
             Message::ResetProfile => {
                 engine.reset_voice_profile();
                 self.toast("Voice profile reset — it will relearn as you talk");
+            }
+            Message::TogglePad => {
+                self.pad_open = !self.pad_open;
+                self.pad_editing = false;
+                self.armed_remove = None;
+            }
+            Message::PlayPad(id) => match engine.play_pad(&id) {
+                Ok(()) => self.pad_last = Some(id),
+                Err(e) => self.toast(format!("Couldn't play it: {e}")),
+            },
+            Message::StopPad => engine.stop_pad(),
+            Message::PadVolume(v) => {
+                engine.set_pad_volume(v);
+                self.refresh();
+            }
+            Message::AddPad => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Add a sound (up to 10 seconds)")
+                            .add_filter("Sounds", &SOUND_FILES)
+                            .pick_file()
+                            .await
+                            .map(|f| f.path().to_path_buf())
+                    },
+                    Message::PadPicked,
+                );
+            }
+            Message::PadPicked(None) => {}
+            Message::PadPicked(Some(path)) => {
+                self.pad_adding = true;
+                return Task::perform(blocking(move || engine.add_pad(&path)), Message::PadAdded);
+            }
+            Message::PadAdded(r) => {
+                self.pad_adding = false;
+                match r {
+                    Ok(name) => self.toast(format!("Added {name}. Only you can play it; everyone in the channel hears it.")),
+                    Err(e) => self.toast(format!("Couldn't add that sound: {e}")),
+                }
+                self.refresh();
+            }
+            Message::EditPads => {
+                if self.pad_editing {
+                    // Done: keep names typed without pressing Enter.
+                    for p in self.snap.pads.iter().filter(|p| p.custom) {
+                        if let Some(name) = self.pad_names.get(&p.id).filter(|n| **n != p.name) {
+                            engine.rename_pad(&p.id, name);
+                        }
+                    }
+                    self.refresh();
+                }
+                self.pad_editing = !self.pad_editing;
+                self.armed_remove = None;
+                self.pad_names = self.snap.pads.iter().filter(|p| p.custom).map(|p| (p.id.clone(), p.name.clone())).collect();
+            }
+            Message::PadNameDraft(id, name) => {
+                self.pad_names.insert(id, name);
+            }
+            Message::PadRename(id) => {
+                if let Some(name) = self.pad_names.get(&id) {
+                    engine.rename_pad(&id, name);
+                    self.refresh();
+                }
+            }
+            Message::RemovePad(id) => {
+                if self.armed_remove.as_ref() == Some(&id) {
+                    self.armed_remove = None;
+                    engine.remove_pad(&id);
+                    self.refresh();
+                } else {
+                    self.armed_remove = Some(id);
+                    self.toast("Click the bin again to remove this sound");
+                }
             }
             Message::WindowHandle(hwnd) => taskbar::set_large_icon(hwnd),
             Message::PointerMoved => self.pointer_moved = Instant::now(),
@@ -1145,6 +1248,17 @@ impl App {
         };
         let visible = self.controls_visible();
         let mut layers = vec![content];
+        if visible && self.pad_open && self.snap.channel.is_some() {
+            layers.push(
+                container(self.soundpad())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::End)
+                    .padding(iced::Padding { bottom: 96.0, ..iced::Padding::new(22.0) })
+                    .into(),
+            );
+        }
         if visible {
             layers.push(
                 container(self.dock())
@@ -1197,7 +1311,12 @@ impl App {
         };
         let settings = btn(Icon::Sliders, Tone::Normal, TEXT, "Settings", Message::OpenSettings);
 
-        let mut items = row![mic, deafen, share, settings].spacing(10).align_y(Alignment::Center);
+        let mut items = row![mic, deafen, share].spacing(10).align_y(Alignment::Center);
+        if self.snap.channel.is_some() {
+            let (tone, fg) = if self.pad_open { (Tone::Active, BG) } else { (Tone::Normal, TEXT) };
+            items = items.push(btn(Icon::Volume, tone, fg, "Soundpad", Message::TogglePad));
+        }
+        items = items.push(settings);
         if self.snap.channel.is_some() {
             items = items.push(btn(Icon::PhoneOff, Tone::Danger, RED, "Disconnect", Message::Disconnect));
         }
@@ -1211,6 +1330,114 @@ impl App {
             );
         }
         container(items).padding(8).style(theme::dock).into()
+    }
+
+    /// Pads for everyone in the channel to hear, the volume they all play
+    /// at here, and (in edit mode) our own sounds to rename or remove.
+    fn soundpad(&self) -> El<'_> {
+        let playing = self.snap.pad_playing;
+        let small = |i: Icon, tone: Tone, fg: Color, msg: Option<Message>| {
+            button(icon(i, 15.0, fg)).padding(8).style(theme::dock_button(tone)).on_press_maybe(msg)
+        };
+        let has_ours = self.snap.pads.iter().any(|p| p.custom);
+        let mut header = row![
+            icon(Icon::Volume, 16.0, PINK),
+            text("Soundpad").size(15).font(BOLD),
+            Space::new().width(Length::Fill),
+            tooltip(
+                row![
+                    icon(Icon::Headphones, 14.0, MUTED),
+                    slider(0.0..=1.0, self.snap.pad_volume, Message::PadVolume).step(0.01f32).width(110).style(theme::volume),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                container(text("How loud sounds play for you").size(12)).padding([5, 9]).style(theme::dock),
+                tooltip::Position::Top,
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if playing {
+            header = header.push(small(Icon::Square, Tone::Active, BG, Some(Message::StopPad)));
+        }
+        if has_ours {
+            let tone = if self.pad_editing { Tone::Active } else { Tone::Normal };
+            let fg = if self.pad_editing { BG } else { TEXT };
+            header = header.push(small(Icon::Pencil, tone, fg, Some(Message::EditPads)));
+        }
+        header = header.push(small(Icon::Close, Tone::Normal, TEXT, Some(Message::TogglePad)));
+
+        let add_label = if self.pad_adding { "Reading…" } else { "+ Add sound" };
+        let add = button(container(text(add_label).size(13).color(GREEN)).center_x(Length::Fill))
+            .width(118)
+            .padding([12, 10])
+            .style(theme::pad(GREEN, false))
+            .on_press_maybe((!self.pad_adding).then_some(Message::AddPad));
+
+        let body: El = if self.pad_editing {
+            let mut list = column![].spacing(8);
+            for p in self.snap.pads.iter().filter(|p| p.custom) {
+                let draft = self.pad_names.get(&p.id).cloned().unwrap_or_else(|| p.name.clone());
+                let armed = self.armed_remove.as_ref() == Some(&p.id);
+                let id = p.id.clone();
+                list = list.push(
+                    row![
+                        text_input("Name", &draft)
+                            .on_input(move |s| Message::PadNameDraft(id.clone(), s))
+                            .on_submit(Message::PadRename(p.id.clone()))
+                            .padding([8, 10])
+                            .size(13)
+                            .style(theme::input),
+                        small(
+                            Icon::Trash,
+                            if armed { Tone::Danger } else { Tone::Normal },
+                            if armed { RED } else { MUTED },
+                            Some(Message::RemovePad(p.id.clone())),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            column![
+                text("Rename your sounds (Enter saves) or remove them. Built-in ones stay.").size(12).color(MUTED),
+                scrollable(list).height(Length::Shrink),
+            ]
+            .spacing(10)
+            .into()
+        } else {
+            let mut pads: Vec<El> = self
+                .snap
+                .pads
+                .iter()
+                .map(|p| {
+                    let color = if p.custom { theme::group_color(&p.id) } else { avatar_color(xxhash_rust::xxh3::xxh3_64(p.id.as_bytes())) };
+                    button(container(text(short(&p.name, 14)).size(13).wrapping(text::Wrapping::None)).center_x(Length::Fill))
+                        .width(118)
+                        .padding([12, 10])
+                        .style(theme::pad(color, playing && self.pad_last.as_ref() == Some(&p.id)))
+                        .on_press(Message::PlayPad(p.id.clone()))
+                        .into()
+                })
+                .collect();
+            pads.push(add.into());
+            scrollable(row(pads).spacing(8).wrap().vertical_spacing(8)).height(Length::Shrink).into()
+        };
+        container(
+            column![
+                header,
+                body,
+                text("Everyone in the channel hears what you play. Sounds you add stay on this computer, for this group.")
+                    .size(11)
+                    .color(FAINT),
+            ]
+            .spacing(14),
+        )
+        .max_width(660)
+        .max_height(360)
+        .padding(16)
+        .style(theme::modal)
+        .into()
     }
 
     /// Not in a channel: what to do next (make or join a group, pick a channel).
@@ -1256,9 +1483,16 @@ impl App {
     fn room_stage(&self) -> El<'_> {
         let me = &self.snap.me;
         let (glow, pulse) = self.glow(me.id);
-        let mut tiles: Vec<El> = vec![participant(me.id, &me.name, "You", glow, pulse, me.muted || me.deafened, false, None)];
+        let you = if self.snap.pad_playing { "You · playing a sound" } else { "You" };
+        let mut tiles: Vec<El> = vec![participant(me.id, &me.name, you, glow, pulse, me.muted || me.deafened, false, None)];
         for p in self.members(self.snap.channel) {
-            let sub = if p.colocated { "in this room".to_string() } else { latency(p.rtt_us) };
+            let sub = if p.pad {
+                "playing a sound".to_string()
+            } else if p.colocated {
+                "in this room".to_string()
+            } else {
+                latency(p.rtt_us)
+            };
             let watch = p.sharing.is_some().then_some(Message::Watch(p.id));
             let (glow, pulse) = self.glow(p.id);
             tiles.push(participant(p.id, &p.name, &sub, glow, pulse, p.muted || p.deafened, p.sharing.is_some(), watch));
@@ -1284,7 +1518,8 @@ impl App {
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .padding(iced::Padding { top: 32.0, right: 32.0, bottom: 110.0, left: 32.0 })
+            // Room for the soundpad above the dock when it's open.
+            .padding(iced::Padding { top: 32.0, right: 32.0, bottom: if self.pad_open { 330.0 } else { 110.0 }, left: 32.0 })
             .into()
     }
 
@@ -1960,6 +2195,15 @@ fn avatar<'a>(id: u64, name: &str, size: f32, glow: f32, pulse: f32) -> El<'a> {
 }
 
 /// Up to two letters for a group's button: "Disco Crew" → "DC".
+/// `name`, cut to `max` characters with an ellipsis.
+fn short(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_string();
+    }
+    let cut: String = name.chars().take(max - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
 fn initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     let letters: String = match words.as_slice() {

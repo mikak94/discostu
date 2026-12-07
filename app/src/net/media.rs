@@ -30,6 +30,9 @@ pub async fn receive(engine: Arc<Engine>, peer: Arc<Peer>) {
             Some(Datagram::Stream { seq, samples, .. }) => {
                 engine.audio.receive_stream(peer.id, seq, samples);
             }
+            Some(Datagram::Pad { seq, samples, .. }) => {
+                engine.audio.receive_pad(peer.id, seq, samples);
+            }
             Some(Datagram::Ping { t0 }) => {
                 protocol::write_pong(&mut out, engine.me, t0, clock::now_us());
                 link.send(&out);

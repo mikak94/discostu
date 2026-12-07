@@ -76,6 +76,43 @@ disk, so they survive restarts):
 - You only hear and send voice to people in your channel. Audio flows directly
   between members, so channels add no latency.
 
+## Sounds
+
+Only you hear these, and only for your own channel:
+
+| When | File (`app/assets/sounds/`) |
+|---|---|
+| Someone joins / leaves your channel | `enters.wav` / `leaves.wav` |
+| You join a channel / disconnect / move to another channel | `events/you_joined_channel.wav` / `events/you_left_channel.wav` / `events/you_switched_channel.wav` |
+| Someone in your channel (or you) starts / stops sharing a screen | `events/stream_started.wav` / `events/stream_ended.wav` |
+| Someone starts / stops watching your share (only you, the sharer, hear it) | `events/viewer_joined.wav` / `events/viewer_left.wav` |
+
+Coming or going while sharing plays only the join/leave sound. The files in
+`events/` and `soundpad/` are synthesized placeholders: replace them with real
+recordings under the same names (16-bit WAV, any rate, mono or stereo).
+
+## Soundpad
+
+The speaker button in the dock (while in a channel) opens the soundpad.
+Pressing a pad plays it to everyone in your channel, and to you. It's sent
+as its own stereo stream (`Pad` datagrams, only while a sound plays), so
+everyone controls how loud everyone's sounds are with the soundpad volume
+slider, scaled by each person's own volume. Pressing another pad cuts off the
+one playing; pads go out even while you're muted.
+
+- Built-in pads (`assets/sounds/soundpad/`): airhorn, rimshot, applause,
+  sad trombone, drumroll, crickets, ta-da.
+- **+ Add sound** takes mp3, m4a/aac, ogg/vorbis, flac or wav files up to 10
+  seconds. They're copied to `<config dir>/soundpad/<group code>/` and listed
+  in `config.json` under that group: each group has its own, and they never
+  leave your computer (the others hear them through the stream). The pencil
+  renames or removes them.
+- Every sound plays at **-16 LUFS** (ITU-R BS.1770 integrated loudness,
+  K-weighted and gated). An added sound is measured once, when added, and its
+  gain is saved with it; built-in ones are measured when first played. Gain is
+  capped at ±24 dB and never pushes peaks more than 6 dB past full scale (the
+  soft limiter rounds them off); beyond that it plays a little quieter.
+
 ## Broker
 
 `broker/` is a small tokio + quinn server: presence, address exchange, and
@@ -169,6 +206,8 @@ DISCOSTU_PROFILE=a discostu --headless --broker 127.0.0.1 --group TEST-TEST-TEST
 DISCOSTU_PROFILE=b discostu --headless --broker 127.0.0.1 --group TEST-TEST-TEST-TEST --join-any --watch --leave-after 20
 discostu --headless --broker 127.0.0.1 --new-group "Jam crew"   # prints the new code
 discostu --headless --share-window "visual studio code"
+DISCOSTU_PROFILE=a discostu --headless --add-pad boing.mp3          # adds it to the group's soundpad
+DISCOSTU_PROFILE=a discostu --headless --join-any --pad builtin:airhorn --pad-at 5
 discostu --audio-devices                           # periods, formats, ASIO drivers
 ```
 

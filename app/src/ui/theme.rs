@@ -315,6 +315,29 @@ pub fn dock_button(tone: Tone) -> impl Fn(&Theme, button::Status) -> button::Sty
     }
 }
 
+/// A soundpad pad: tinted per sound, lit while it plays.
+pub fn pad(color: Color, playing: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let strength: f32 = match (playing, status) {
+            (true, _) => 0.42,
+            (false, button::Status::Pressed) => 0.34,
+            (false, button::Status::Hovered) => 0.24,
+            (false, button::Status::Disabled) => 0.06,
+            _ => 0.13,
+        };
+        button::Style {
+            background: Some(Background::Color(mix(RAISED, color, strength))),
+            text_color: if matches!(status, button::Status::Disabled) { FAINT } else { TEXT },
+            border: Border {
+                color: alpha(color, if playing { 0.9 } else { 0.28 }),
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
 /// Flat list row (peer list, menus).
 pub fn row_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {

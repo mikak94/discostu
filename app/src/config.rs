@@ -22,6 +22,18 @@ pub struct SavedGroup {
     pub name: Option<String>,
 }
 
+/// A sound we added to a group's soundpad. The file is copied into
+/// [`crate::soundpad::folder`]; it stays on this computer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PadSound {
+    pub id: String,
+    pub name: String,
+    /// File name within the group's soundpad folder.
+    pub file: String,
+    /// Brings it to [`crate::audio::clip::TARGET_LUFS`]; measured when added.
+    pub gain_db: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -38,6 +50,10 @@ pub struct Config {
     pub exclusive_audio: bool,
     /// Volume of screen-share audio from others.
     pub stream_volume: f32,
+    /// Volume of soundpad sounds (everyone's, ours included).
+    pub soundpad_volume: f32,
+    /// Sounds we added to each group's soundpad, by group code.
+    pub soundpads: HashMap<String, Vec<PadSound>>,
     /// Send system/app audio along with screen shares.
     pub share_audio: bool,
     /// Cancel our own speaker output from our microphone.
@@ -89,6 +105,8 @@ impl Default for Config {
             mic_channel: None,
             exclusive_audio: false,
             stream_volume: 1.0,
+            soundpad_volume: 0.7,
+            soundpads: HashMap::new(),
             share_audio: true,
             echo_cancel: true,
             crosstalk_cancel: true,

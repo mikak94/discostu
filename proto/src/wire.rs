@@ -138,6 +138,7 @@ pub fn read_frame(r: &mut impl Read, buf: &mut Vec<u8>, max_len: usize) -> io::R
 //   (`sender` is informational: receivers use the connection's identity)
 //   Audio: seq u32 | capture_us u64 | flags u8 | count u16 | i16 samples
 //   Stream: same as Audio, interleaved stereo samples
+//   Pad:    same as Stream (soundpad sounds, sent only while one plays)
 //   Ping:  t0 u64
 //   Pong:  t0 u64 | t_remote u64
 // ---------------------------------------------------------------------------
@@ -147,6 +148,7 @@ const KIND_AUDIO: u8 = 1;
 const KIND_PING: u8 = 2;
 const KIND_PONG: u8 = 3;
 const KIND_STREAM: u8 = 4;
+const KIND_PAD: u8 = 5;
 const HEADER: usize = 10;
 
 pub const AUDIO_FLAG_VOICE: u8 = 1;
@@ -163,6 +165,12 @@ pub enum Datagram<'a> {
     },
     /// Screen-share audio, interleaved stereo.
     Stream {
+        sender: PeerId,
+        seq: u32,
+        samples: &'a [u8],
+    },
+    /// Soundpad sound, interleaved stereo.
+    Pad {
         sender: PeerId,
         seq: u32,
         samples: &'a [u8],
@@ -192,11 +200,15 @@ impl<'a> Datagram<'a> {
                 let samples = body.get(15..15 + count * 2)?;
                 Some(Datagram::Audio { sender, seq, flags, samples })
             }
-            KIND_STREAM if body.len() >= 15 => {
+            KIND_STREAM | KIND_PAD if body.len() >= 15 => {
                 let seq = u32::from_le_bytes(body[0..4].try_into().ok()?);
                 let count = u16::from_le_bytes(body[13..15].try_into().ok()?) as usize;
                 let samples = body.get(15..15 + count * 2)?;
-                Some(Datagram::Stream { sender, seq, samples })
+                Some(if b[1] == KIND_PAD {
+                    Datagram::Pad { sender, seq, samples }
+                } else {
+                    Datagram::Stream { sender, seq, samples }
+                })
             }
             KIND_PING if body.len() >= 8 => Some(Datagram::Ping {
                 t0: u64::from_le_bytes(body[0..8].try_into().ok()?),
@@ -243,6 +255,12 @@ pub fn write_stream(out: &mut Vec<u8>, sender: PeerId, seq: u32, samples: &[f32]
     out[1] = KIND_STREAM;
 }
 
+/// Same layout as audio, different kind; `samples` is interleaved stereo.
+pub fn write_pad(out: &mut Vec<u8>, sender: PeerId, seq: u32, samples: &[f32]) {
+    write_audio(out, sender, seq, 0, 0, samples);
+    out[1] = KIND_PAD;
+}
+
 pub fn write_ping(out: &mut Vec<u8>, sender: PeerId, t0: u64) {
     header(out, KIND_PING, sender);
     out.extend_from_slice(&t0.to_le_bytes());
@@ -282,6 +300,17 @@ mod tests {
         for (a, b) in out.iter().zip(&samples) {
             assert!((a - b).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn pad_and_stream_stay_apart() {
+        let samples = [0.25f32; BLOCK * 2];
+        let mut buf = Vec::new();
+        write_pad(&mut buf, 1, 9, &samples);
+        assert!(buf.len() <= MAX_DATAGRAM);
+        assert!(matches!(Datagram::parse(&buf), Some(Datagram::Pad { seq: 9, samples, .. }) if samples.len() == BLOCK * 4));
+        write_stream(&mut buf, 1, 9, &samples);
+        assert!(matches!(Datagram::parse(&buf), Some(Datagram::Stream { .. })));
     }
 
     #[test]

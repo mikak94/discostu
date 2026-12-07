@@ -1,7 +1,10 @@
 //! `discostu --headless [--share | --share-window <title>] [--watch] [--seconds N]
 //!   [--create-channel <name>] [--join-any] [--diagnostics <after seconds>] [--stop-share-after <seconds>]
 //!   [--group <code> | --new-group [name] | --no-group] [--broker <host[:port]> | --no-broker]
-//!   [--leave-after <seconds>]`
+//!   [--leave-after <seconds>] [--share-at <seconds>] [--pad <id> --pad-at <seconds>]
+//!   [--add-pad <file>]`
+//!
+//! `--add-pad <file>` adds a sound to the group's soundpad; `--pad` plays one (e.g. `builtin:drumroll`) once in a channel.
 //!
 //! Runs the engine without a window and prints a status line per second.
 //! Handy for diagnosing networks and for testing two instances on one
@@ -25,6 +28,7 @@ pub fn run(args: &[String]) {
             std::process::exit(1);
         }
     };
+    engine.audio.log_cues();
     if let Some(b) = value("--broker") {
         engine.set_broker(&b);
     }
@@ -46,6 +50,12 @@ pub fn run(args: &[String]) {
     if flag("--no-group") {
         engine.switch_group(None);
     }
+    if let Some(file) = value("--add-pad") {
+        match engine.add_pad(std::path::Path::new(&file)) {
+            Ok(name) => println!("added {name} to the soundpad"),
+            Err(e) => println!("--add-pad: {e}"),
+        }
+    }
     let snap = engine.snapshot();
     println!(
         "discostu {} ({:016x}) udp {} · group {} · broker {}",
@@ -62,7 +72,7 @@ pub fn run(args: &[String]) {
     let mut create = value("--create-channel");
 
     let wanted_window = value("--share-window").map(|s| s.to_lowercase());
-    if flag("--share") || wanted_window.is_some() {
+    let share = || {
         let sources = screen::sources();
         let pick = match &wanted_window {
             Some(w) => sources.iter().find(|s| s.is_window() && s.title.to_lowercase().contains(w)),
@@ -80,6 +90,9 @@ pub fn run(args: &[String]) {
             },
             None => println!("nothing to share matched"),
         }
+    };
+    if flag("--share") || wanted_window.is_some() {
+        share();
     }
 
     let start = Instant::now();
@@ -139,6 +152,9 @@ pub fn run(args: &[String]) {
                 if p.sharing.is_some() { " [sharing]" } else { "" },
                 if p.streaming { " [audio]" } else { "" },
             );
+            if p.pad {
+                line += " [soundpad]";
+            }
         }
         for p in s.peers.iter().filter(|p| p.stream_net.received > 0) {
             line += &format!(
@@ -170,6 +186,13 @@ pub fn run(args: &[String]) {
         line += &format!(" | in {}", channel_name(s.channel));
         for p in &s.peers {
             line += &format!(" | {} in {}", p.name, channel_name(p.channel));
+        }
+        if s.pad_playing {
+            line += " | playing a sound";
+        }
+        let cues = engine.audio.take_cue_log();
+        if !cues.is_empty() {
+            line += &format!(" | sounds {cues:?}");
         }
         if let Some(n) = engine.take_notice() {
             line += &format!(" | notice: {n}");
@@ -206,6 +229,18 @@ pub fn run(args: &[String]) {
         if value("--leave-after").and_then(|s| s.parse::<u64>().ok()) == Some(start.elapsed().as_secs()) {
             engine.disconnect();
             println!("left the channel");
+        }
+        let at = |f: &str| value(f).and_then(|s| s.parse::<u64>().ok()) == Some(start.elapsed().as_secs());
+        if at("--share-at") {
+            share();
+        }
+        if at("--pad-at")
+            && let Some(id) = value("--pad")
+        {
+            match engine.play_pad(&id) {
+                Ok(()) => println!("playing {id}"),
+                Err(e) => println!("--pad: {e}"),
+            }
         }
         if value("--stop-share-after").and_then(|s| s.parse::<u64>().ok()) == Some(start.elapsed().as_secs()) {
             engine.stop_share();

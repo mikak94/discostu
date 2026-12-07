@@ -28,6 +28,7 @@ use crate::audio::{
     AudioSettings, AudioShared, Cue, DeviceSpec, DeviceStatus, Driver, NetStats, PeerAudio, ProfileEdit, ProfileView,
 };
 use crate::config::{Config, SavedGroup};
+use crate::soundpad::{self, PadView};
 use crate::net::{self, Link, portmap::PortMap, quic};
 use crate::protocol::{Channel, ChannelId, ChannelRef, Ctrl, PeerId, PeerStatus, ShareInfo};
 use crate::screen::{Hub, HubStats, Source, VideoSink, VideoStats, Viewer};
@@ -137,6 +138,22 @@ pub struct Engine {
     /// Our channel and who was in it at the last reroute, to play the
     /// enter/leave sounds when that changes.
     company: Mutex<(Option<ChannelRef>, HashSet<PeerId>)>,
+    /// Screen shares around us at the last look, for their sounds.
+    shares: Mutex<ShareScene>,
+    /// Soundpad sounds decoded so far.
+    pads: soundpad::Cache,
+}
+
+/// What [`Engine::share_cues`] compares against.
+#[derive(Default)]
+struct ShareScene {
+    here: Option<ChannelRef>,
+    /// Peers in our channel, and those of them sharing.
+    present: HashSet<PeerId>,
+    sharing: HashSet<PeerId>,
+    /// We share, and this many people watch.
+    mine: bool,
+    viewers: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -173,6 +190,8 @@ pub struct PeerView {
     pub stream_net: NetStats,
     /// Their screen-share audio is arriving.
     pub streaming: bool,
+    /// One of their soundpad sounds is playing.
+    pub pad: bool,
     pub channel: Option<ChannelRef>,
 }
 
@@ -238,6 +257,11 @@ pub struct Snapshot {
     pub suppression_amount: f32,
     pub share_audio: bool,
     pub stream_volume: f32,
+    /// The active group's soundpad.
+    pub pads: Vec<PadView>,
+    pub pad_volume: f32,
+    /// One of our soundpad sounds is going out.
+    pub pad_playing: bool,
     /// Top of the per-person volume sliders.
     pub max_volume: f32,
     pub mic_gain_db: f32,
@@ -278,6 +302,7 @@ impl Engine {
             AudioSettings {
                 spec: device_spec(&cfg),
                 stream_volume: cfg.stream_volume,
+                pad_volume: cfg.soundpad_volume,
                 mic_gain_db: cfg.mic_gain_db,
                 profile_learning: cfg.profile_learning,
                 gate_threshold: cfg.gate_threshold,
@@ -316,6 +341,8 @@ impl Engine {
             portmap: Mutex::new(PortMap::Trying),
             last_presence: Mutex::new(None),
             company: Mutex::new((None, HashSet::new())),
+            shares: Mutex::new(ShareScene::default()),
+            pads: soundpad::Cache::default(),
         });
         quic::spawn_accept(engine.clone());
         net::media::spawn_pinger(engine.clone());
@@ -335,7 +362,8 @@ impl Engine {
     }
 
     /// Catches what changes without anyone calling us: a share whose window
-    /// closed, and through [`Self::publish`], any status nobody published.
+    /// closed, someone starting or stopping to watch ours, and through
+    /// [`Self::publish`], any status nobody published.
     fn housekeeping(&self) {
         self.reap_share();
         self.publish();
@@ -380,6 +408,46 @@ impl Engine {
             }
             changed
         });
+        self.share_cues();
+    }
+
+    /// Plays the screen-share sounds for what changed since the last look:
+    /// someone in our channel (or we, anywhere) starting or ending a share,
+    /// and people starting or stopping to watch ours. Coming or going while
+    /// sharing gets the enter/leave sound only.
+    fn share_cues(&self) {
+        let here = *self.channel.lock();
+        let hub = self.share_hub();
+        let mine = hub.is_some();
+        let viewers = hub.map_or(0, |h| h.stats().viewers);
+        let (mut present, mut sharing) = (HashSet::new(), HashSet::new());
+        if here.is_some() {
+            for p in self.peers.read().values() {
+                let st = p.status.lock();
+                if st.channel == here && p.heard.load(Ordering::Relaxed) {
+                    present.insert(p.id);
+                    if st.sharing.is_some() {
+                        sharing.insert(p.id);
+                    }
+                }
+            }
+        }
+        let mut last = self.shares.lock();
+        let (mut started, mut ended) = (mine && !last.mine, !mine && last.mine);
+        if last.here == here {
+            started |= sharing.iter().any(|id| last.present.contains(id) && !last.sharing.contains(id));
+            ended |= last.sharing.iter().any(|id| present.contains(id) && !sharing.contains(id));
+        }
+        if started {
+            self.audio.play_cue(Cue::StreamStarted);
+        }
+        if ended {
+            self.audio.play_cue(Cue::StreamEnded);
+        }
+        if mine && last.mine && viewers != last.viewers {
+            self.audio.play_cue(if viewers > last.viewers { Cue::ViewerJoined } else { Cue::ViewerLeft });
+        }
+        *last = ShareScene { here, present, sharing, mine, viewers };
     }
 
     /// Our status, now and whenever it changes. The current one counts as
@@ -790,18 +858,26 @@ impl Engine {
                     with_us.insert(p.id);
                 }
             }
-            // Our own moves change who's around without anyone coming or going.
-            if company.0 == here {
-                if with_us.iter().any(|id| !company.1.contains(id)) {
-                    self.audio.play_cue(Cue::Enter);
-                } else if company.1.iter().any(|id| !with_us.contains(id)) {
-                    self.audio.play_cue(Cue::Leave);
+            // Our own moves have their own sounds; nobody else came or went.
+            match (company.0, here) {
+                (before, now) if before == now => {
+                    if with_us.iter().any(|id| !company.1.contains(id)) {
+                        self.audio.play_cue(Cue::Enter);
+                    } else if company.1.iter().any(|id| !with_us.contains(id)) {
+                        self.audio.play_cue(Cue::Leave);
+                    }
                 }
+                (None, Some(_)) => self.audio.play_cue(Cue::YouJoined),
+                (Some(_), None) => self.audio.play_cue(Cue::YouLeft),
+                (Some(_), Some(_)) => self.audio.play_cue(Cue::YouSwitched),
+                (None, None) => unreachable!("covered by the first arm"),
             }
             *company = (here, with_us);
         }
         if here != current {
             self.publish();
+        } else {
+            self.share_cues();
         }
     }
 
@@ -1053,6 +1129,88 @@ impl Engine {
         Some(result)
     }
 
+    // --- soundpad -----------------------------------------------------------
+
+    /// Plays pad `id` to everyone in our channel (cutting off our last one).
+    pub fn play_pad(&self, id: &str) -> Result<(), String> {
+        if self.channel.lock().is_none() {
+            return Err("join a channel to play sounds".into());
+        }
+        let ours = self.our_pad(id);
+        let sound = self.pads.get(id, ours.as_ref().map(|(g, p)| (g.as_str(), p)))?;
+        self.audio.play_pad(sound);
+        Ok(())
+    }
+
+    pub fn stop_pad(&self) {
+        self.audio.stop_pad();
+    }
+
+    /// The active group and our entry for pad `id`, if we added it there.
+    fn our_pad(&self, id: &str) -> Option<(String, crate::config::PadSound)> {
+        let cfg = self.cfg.lock();
+        let group = cfg.active_group.clone()?;
+        let pad = cfg.soundpads.get(&group)?.iter().find(|p| p.id == id)?.clone();
+        Some((group, pad))
+    }
+
+    /// Adds a sound file to the active group's soundpad (blocking: decodes
+    /// and measures it). Returns its name.
+    pub fn add_pad(&self, path: &std::path::Path) -> Result<String, String> {
+        let group = self.cfg.lock().active_group.clone().ok_or("join a group first")?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().replace(['_', '-'], " ");
+        let name = match clip(&stem) {
+            n if n.is_empty() => "Sound".to_string(),
+            n => n,
+        };
+        let id = format!("{:016x}", identity::random_u64());
+        let (pad, sound) = soundpad::import(&group, path, id.clone(), name.clone())?;
+        self.pads.insert(&id, sound);
+        let mut cfg = self.cfg.lock();
+        cfg.soundpads.entry(group).or_default().push(pad);
+        cfg.save();
+        Ok(name)
+    }
+
+    pub fn rename_pad(&self, id: &str, name: &str) {
+        let name = clip(name);
+        if name.is_empty() {
+            return;
+        }
+        let mut cfg = self.cfg.lock();
+        let Some(group) = cfg.active_group.clone() else { return };
+        if let Some(p) = cfg.soundpads.get_mut(&group).and_then(|l| l.iter_mut().find(|p| p.id == id)) {
+            p.name = name;
+            cfg.save();
+        }
+    }
+
+    /// Takes one of our sounds off the active group's soundpad and deletes
+    /// our copy of the file.
+    pub fn remove_pad(&self, id: &str) {
+        let mut cfg = self.cfg.lock();
+        let Some(group) = cfg.active_group.clone() else { return };
+        let Some(list) = cfg.soundpads.get_mut(&group) else { return };
+        let Some(i) = list.iter().position(|p| p.id == id) else { return };
+        let pad = list.remove(i);
+        if list.is_empty() {
+            cfg.soundpads.remove(&group);
+        }
+        cfg.save();
+        drop(cfg);
+        self.pads.forget(id);
+        let _ = std::fs::remove_file(soundpad::folder(&group).join(pad.file));
+    }
+
+    /// Volume of everyone's soundpad sounds (0..1).
+    pub fn set_pad_volume(&self, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        self.audio.pad_volume.store(v);
+        let mut cfg = self.cfg.lock();
+        cfg.soundpad_volume = v;
+        cfg.save();
+    }
+
     fn group_views(&self) -> Vec<GroupView> {
         let cfg = self.cfg.lock();
         cfg.groups
@@ -1142,6 +1300,7 @@ impl Engine {
                     stream_jitter: *au.stream_stats.lock(),
                     stream_net: *au.stream_net.lock(),
                     streaming: au.streaming(),
+                    pad: au.in_channel() && au.pad_active(),
                     channel: st.channel,
                 }
             })
@@ -1182,6 +1341,9 @@ impl Engine {
             suppression_amount: cfg.suppression_amount,
             share_audio: cfg.share_audio,
             stream_volume: cfg.stream_volume,
+            pads: soundpad::pads(&cfg, cfg.active_group.as_deref()),
+            pad_volume: cfg.soundpad_volume,
+            pad_playing: a.pad_playing.load(Ordering::Relaxed),
             max_volume: cfg.max_volume,
             mic_gain_db: cfg.mic_gain_db,
             profile: a.profile_view.lock().clone(),

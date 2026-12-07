@@ -1,26 +1,69 @@
-//! Notification sounds (someone entered or left our channel), mixed into
-//! the playback on the DSP thread.
+//! Notification sounds, mixed into the playback on the DSP thread. Only we
+//! hear them.
 
-use super::resample::Resampler;
+use super::clip::decode_bundled;
 use crate::protocol::SAMPLE_RATE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
-    Enter = 1,
-    Leave = 2,
+    /// Someone came into our channel.
+    Enter,
+    /// Someone left our channel.
+    Leave,
+    /// We joined a channel from none.
+    YouJoined,
+    /// We left voice.
+    YouLeft,
+    /// We moved from one channel straight to another.
+    YouSwitched,
+    /// Someone in our channel (or we) started sharing a screen.
+    StreamStarted,
+    /// Someone in our channel (or we) stopped sharing.
+    StreamEnded,
+    /// Someone started watching our share.
+    ViewerJoined,
+    /// Someone stopped watching our share.
+    ViewerLeft,
 }
 
 impl Cue {
-    pub(super) fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(Self::Enter),
-            2 => Some(Self::Leave),
-            _ => None,
+    const ALL: [Cue; 9] = [
+        Cue::Enter,
+        Cue::Leave,
+        Cue::YouJoined,
+        Cue::YouLeft,
+        Cue::YouSwitched,
+        Cue::StreamStarted,
+        Cue::StreamEnded,
+        Cue::ViewerJoined,
+        Cue::ViewerLeft,
+    ];
+
+    pub(super) fn bit(self) -> u32 {
+        1 << self as u32
+    }
+
+    /// The cues set in a [`Cue::bit`] mask.
+    pub(super) fn from_bits(bits: u32) -> impl Iterator<Item = Cue> {
+        Self::ALL.into_iter().filter(move |c| bits & c.bit() != 0)
+    }
+
+    fn sound(self) -> &'static [u8] {
+        match self {
+            Cue::Enter => include_bytes!("../../assets/sounds/enters.wav"),
+            Cue::Leave => include_bytes!("../../assets/sounds/leaves.wav"),
+            Cue::YouJoined => include_bytes!("../../assets/sounds/events/you_joined_channel.wav"),
+            Cue::YouLeft => include_bytes!("../../assets/sounds/events/you_left_channel.wav"),
+            Cue::YouSwitched => include_bytes!("../../assets/sounds/events/you_switched_channel.wav"),
+            Cue::StreamStarted => include_bytes!("../../assets/sounds/events/stream_started.wav"),
+            Cue::StreamEnded => include_bytes!("../../assets/sounds/events/stream_ended.wav"),
+            Cue::ViewerJoined => include_bytes!("../../assets/sounds/events/viewer_joined.wav"),
+            Cue::ViewerLeft => include_bytes!("../../assets/sounds/events/viewer_left.wav"),
         }
     }
 
     fn index(self) -> usize {
-        self as usize - 1
+        self as usize
     }
 }
 
@@ -29,7 +72,7 @@ const VOICES: usize = 4;
 
 pub struct CuePlayer {
     /// Interleaved stereo at [`SAMPLE_RATE`], indexed by [`Cue::index`].
-    sounds: [Vec<f32>; 2],
+    sounds: Vec<Vec<f32>>,
     /// (sound, position in samples) of each cue still playing.
     playing: Vec<(usize, usize)>,
 }
@@ -37,10 +80,7 @@ pub struct CuePlayer {
 impl CuePlayer {
     pub fn new() -> Self {
         Self {
-            sounds: [
-                decode_wav(include_bytes!("../../assets/sounds/enters.wav")),
-                decode_wav(include_bytes!("../../assets/sounds/leaves.wav")),
-            ],
+            sounds: Cue::ALL.iter().map(|c| decode_bundled(c.sound())).collect(),
             playing: Vec::with_capacity(VOICES),
         }
     }
@@ -72,40 +112,6 @@ impl CuePlayer {
     }
 }
 
-/// 16-bit PCM WAV (mono or stereo, any rate) → interleaved stereo at
-/// [`SAMPLE_RATE`]. Anything else decodes to silence.
-fn decode_wav(wav: &[u8]) -> Vec<f32> {
-    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    let (mut channels, mut rate, mut bits, mut data) = (0usize, 0u32, 0u16, &[][..]);
-    let mut p = 12;
-    while p + 8 <= wav.len() {
-        let len = u32_at(wav, p + 4) as usize;
-        let body = &wav[p + 8..(p + 8 + len).min(wav.len())];
-        match &wav[p..p + 4] {
-            b"fmt " if body.len() >= 16 => {
-                channels = u16_at(body, 2) as usize;
-                rate = u32_at(body, 4);
-                bits = u16_at(body, 14);
-            }
-            b"data" => data = body,
-            _ => {}
-        }
-        p += 8 + len + (len & 1);
-    }
-    if bits != 16 || !(1..=2).contains(&channels) || rate == 0 {
-        return Vec::new();
-    }
-    let sample = |f: &[u8], c: usize| i16::from_le_bytes([f[2 * c], f[2 * c + 1]]) as f32 / 32768.0;
-    let stereo: Vec<f32> = data
-        .chunks_exact(2 * channels)
-        .flat_map(|f| [sample(f, 0), sample(f, channels - 1)])
-        .collect();
-    let mut out = Vec::with_capacity(stereo.len() * SAMPLE_RATE as usize / rate as usize + 8);
-    Resampler::with_channels(rate, SAMPLE_RATE, 2).process_interleaved(&stereo, &mut out);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,7 +121,7 @@ mod tests {
         let player = CuePlayer::new();
         for s in &player.sounds {
             let seconds = s.len() as f32 / 2.0 / SAMPLE_RATE as f32;
-            assert!((1.0..10.0).contains(&seconds), "{seconds} s");
+            assert!((0.2..10.0).contains(&seconds), "{seconds} s");
             let peak = s.iter().fold(0f32, |m, x| m.max(x.abs()));
             assert!((0.05..=1.0).contains(&peak), "peak {peak}");
         }

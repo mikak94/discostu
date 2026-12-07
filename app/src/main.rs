@@ -19,6 +19,7 @@ mod headless;
 mod net;
 mod protocol;
 mod screen;
+mod soundpad;
 mod ui;
 mod update;
 
