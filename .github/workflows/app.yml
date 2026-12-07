@@ -43,11 +43,13 @@ jobs:
         include:
           - job: test
             # CI only checks that the tests pass, not that the DSP keeps up
-            # in real time, so skip the optimised dependencies and debug info
-            # of the dev profile: that halves the cold compile.
+            # in real time, so build them unoptimised and without debug info:
+            # a cold compile takes a fifth of the dev profile's time, and the
+            # tests still run in seconds.
             run: >-
               cargo test --locked -p discostu
-              --config 'profile.dev.package."*".opt-level=1'
+              --config profile.dev.opt-level=0
+              --config 'profile.dev.package."*".opt-level=0'
               --config profile.dev.debug=false
           - job: release
             run: DISCOSTU_BUILD=${{ github.run_number }} cargo build --locked --release -p discostu
