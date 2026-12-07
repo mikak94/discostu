@@ -39,8 +39,20 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # asio-sys downloads the ASIO SDK and needs libclang (preinstalled on
-      # the runner, see .cargo/config.toml).
+      # asio-sys needs the ASIO SDK and libclang (preinstalled on the runner,
+      # see .cargo/config.toml). Its build script would fetch the SDK itself,
+      # but unpacks it with PowerShell's Expand-Archive, which fails on current
+      # runners; so fetch and unpack it here and point CPAL_ASIO_DIR at it.
+      - name: ASIO SDK
+        shell: bash
+        run: |
+          curl -sSfL --retry 5 -o "$RUNNER_TEMP/asiosdk.zip" https://www.steinberg.net/asiosdk
+          7z x -y -o"$RUNNER_TEMP/asiosdk" "$RUNNER_TEMP/asiosdk.zip" > /dev/null
+          # The SDK root holds common/ and host/ (with asiodrivers.h).
+          header=$(find "$RUNNER_TEMP/asiosdk" -name asiodrivers.h -path '*host*' | head -1)
+          root=$(dirname "$(dirname "$header")")
+          test -f "$root/common/asio.h" -a -d "$root/host/pc"
+          echo "CPAL_ASIO_DIR=$(cygpath -w "$root")" >> "$GITHUB_ENV"
       - run: cargo test --locked -p discostu
       - run: cargo build --locked --release -p discostu
         env:
