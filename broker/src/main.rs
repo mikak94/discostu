@@ -10,12 +10,15 @@
 //! Configuration (environment):
 //! - `BROKER_BIND`: listen address, default `0.0.0.0:47900`. On Fly.io UDP
 //!   must bind `fly-global-services:47900`.
-//! - `BROKER_DATA`: directory for the identity key and `groups.json` (each
-//!   group's name and channels), default `./broker-data`.
+//! - `BROKER_DATA`: directory for the identity key (`identity.bin`) and
+//!   `broker.db`, the SQLite database of groups' names and channels (see
+//!   [`store`]). Default `./broker-data`.
+
+mod store;
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +28,7 @@ use discostu_proto::broker::{
 use discostu_proto::identity::{Group, GroupId, Identity};
 use discostu_proto::tls;
 use discostu_proto::wire::{self, Channel, PeerId};
-use serde::{Deserialize, Serialize};
+use store::{Store, StoreError, Stored};
 use tokio::sync::mpsc;
 
 const MAX_CONNECTIONS: usize = 2000;
@@ -40,86 +43,28 @@ struct Online {
     conn: quinn::Connection,
 }
 
+/// A group with someone online. Groups nobody is in aren't kept in memory;
+/// their name and channels wait in the store.
 #[derive(Default)]
 struct GroupState {
     members: HashMap<PeerId, Online>,
-    /// Set by the first member to join with a name (the group's creator).
-    name: Option<String>,
-    channels: Vec<ChannelEntry>,
+    stored: Stored,
+    /// `stored` came from the store. False if reading it failed when the
+    /// group was opened; the next join tries again.
+    loaded: bool,
 }
 
-impl GroupState {
-    /// Worth keeping when nobody is online.
-    fn is_kept(&self) -> bool {
-        self.name.is_some() || !self.channels.is_empty()
-    }
-}
-
-/// A group as kept on disk.
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
-struct Stored {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    channels: Vec<ChannelEntry>,
-}
-
-/// `groups.json`: group id (hex) → name and channels.
-fn parse_store(json: &[u8]) -> Option<HashMap<String, Stored>> {
-    serde_json::from_slice(json).ok()
-}
-
-/// `channels.json` from before groups had names: group id → channels.
-fn parse_legacy(json: &[u8]) -> Option<HashMap<String, Stored>> {
-    let old: HashMap<String, Vec<ChannelEntry>> = serde_json::from_slice(json).ok()?;
-    Some(old.into_iter().map(|(id, channels)| (id, Stored { name: None, channels })).collect())
-}
-
+/// Who's online where. Only in memory: it's rebuilt as apps reconnect.
+#[derive(Default)]
 struct Broker {
     groups: HashMap<GroupId, GroupState>,
-    store: PathBuf,
     next_serial: u64,
     connections: usize,
 }
 
 impl Broker {
-    /// Reads `groups.json` in `data`, or the older `channels.json`.
-    fn load(data: &Path) -> Self {
-        let store = data.join("groups.json");
-        let saved = std::fs::read(&store)
-            .ok()
-            .and_then(|b| parse_store(&b))
-            .or_else(|| std::fs::read(data.join("channels.json")).ok().and_then(|b| parse_legacy(&b)))
-            .unwrap_or_default();
-        let groups = saved
-            .into_iter()
-            .filter_map(|(hex, s)| {
-                Some((from_hex(&hex)?, GroupState { members: HashMap::new(), name: s.name, channels: s.channels }))
-            })
-            .collect();
-        Self { groups, store, next_serial: 1, connections: 0 }
-    }
-
-    fn save(&self) {
-        let saved: HashMap<String, Stored> = self
-            .groups
-            .iter()
-            .filter(|(_, g)| g.is_kept())
-            .map(|(id, g)| (to_hex(id), Stored { name: g.name.clone(), channels: g.channels.clone() }))
-            .collect();
-        let tmp = self.store.with_extension("tmp");
-        match serde_json::to_vec_pretty(&saved) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &self.store)) {
-                    eprintln!("saving groups failed: {e}");
-                }
-            }
-            Err(e) => eprintln!("encoding groups failed: {e}"),
-        }
-    }
-
     /// Sends the group's current state to all its members.
-    fn broadcast(&mut self, group: &GroupId) {
+    fn broadcast(&self, group: &GroupId) {
         let Some(g) = self.groups.get(group) else { return };
         let members: Vec<Member> = g
             .members
@@ -132,50 +77,45 @@ impl Broker {
             .collect();
         // Every channel, owner online or not: a sleeping PC mustn't empty a
         // channel everyone else is talking in.
-        let state = FromBroker::State { name: g.name.clone(), members, channels: g.channels.clone() };
+        let state = FromBroker::State { name: g.stored.name.clone(), members, channels: g.stored.channels.clone() };
         for m in g.members.values() {
             let _ = m.tx.send(state.clone());
         }
     }
+}
 
-    fn handle(&mut self, group: &GroupId, me: PeerId, msg: ToBroker) {
-        let Some(g) = self.groups.get_mut(group) else { return };
-        let reply = |g: &GroupState, text: &str| {
-            if let Some(m) = g.members.get(&me) {
-                let _ = m.tx.send(FromBroker::Error(text.into()));
-            }
-        };
-        match msg {
-            ToBroker::Join { .. } => return,
-            ToBroker::Presence(p) => {
-                if let Some(m) = g.members.get_mut(&me) {
-                    m.presence = sanitize(p);
-                }
-            }
-            ToBroker::CreateChannel(c) => {
-                let name = clip(&c.name);
-                if name.is_empty() {
-                    return reply(g, "a channel needs a name");
-                }
-                if g.channels.len() >= MAX_CHANNELS {
-                    return reply(g, "this group has too many channels");
-                }
-                if g.channels.iter().any(|e| e.owner == me && e.channel.id == c.id) {
+struct Shared {
+    broker: Mutex<Broker>,
+    store: Store,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Broker> {
+        self.broker.lock().expect("broker lock")
+    }
+
+    /// Shows the outcome of a change to the group's name or channels: the
+    /// group as the store now has it, or why the change was refused.
+    fn settle(&self, group: &GroupId, outcome: Result<Stored, StoreError>, tx: &mpsc::UnboundedSender<FromBroker>) {
+        match outcome {
+            Ok(stored) => {
+                let mut b = self.lock();
+                let Some(g) = b.groups.get_mut(group) else { return };
+                if g.loaded && g.stored == stored {
                     return;
                 }
-                g.channels.push(ChannelEntry { owner: me, channel: Channel { id: c.id, name } });
-                self.save();
+                g.stored = stored;
+                g.loaded = true;
+                b.broadcast(group);
             }
-            ToBroker::DeleteChannel(id) => {
-                let before = g.channels.len();
-                g.channels.retain(|e| !(e.owner == me && e.channel.id == id));
-                if g.channels.len() == before {
-                    return;
-                }
-                self.save();
+            Err(StoreError::TooManyChannels) => {
+                let _ = tx.send(FromBroker::Error("this group has too many channels".into()));
+            }
+            Err(e) => {
+                eprintln!("storing a change in {}: {e}", &to_hex(group)[..8]);
+                let _ = tx.send(FromBroker::Error("the broker couldn't save that; try again in a moment".into()));
             }
         }
-        self.broadcast(group);
     }
 }
 
@@ -204,17 +144,7 @@ fn unmap(a: SocketAddr) -> SocketAddr {
     }
 }
 
-fn to_hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn from_hex(s: &str) -> Option<GroupId> {
-    let bytes: Option<Vec<u8>> =
-        (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
-    bytes?.try_into().ok()
-}
-
-async fn serve(broker: Arc<Mutex<Broker>>, incoming: quinn::Incoming, open_group: GroupId) {
+async fn serve(shared: Arc<Shared>, incoming: quinn::Incoming, open_group: GroupId) {
     let Ok(conn) = incoming.await else { return };
     let Some(me) = tls::remote_id(&conn) else { return };
     let observed = unmap(conn.remote_address());
@@ -229,35 +159,51 @@ async fn serve(broker: Arc<Mutex<Broker>>, incoming: quinn::Incoming, open_group
         return;
     }
 
+    // The group's name and channels, from the store unless already in
+    // memory; and its name, if it has none and this member brings one.
+    let cached = shared.lock().groups.get(&group).filter(|g| g.loaded).map(|g| g.stored.name.is_some());
+    let mut fresh = None;
+    if cached.is_none() {
+        match shared.store.group(&group) {
+            Ok(s) => fresh = Some(s),
+            Err(e) => eprintln!("loading {}: {e}", &to_hex(&group)[..8]),
+        }
+    }
+    let has_name = cached.or(fresh.as_ref().map(|s| s.name.is_some())).unwrap_or(false);
+    if let Some(n) = name.as_deref().map(clip).filter(|n| !n.is_empty() && !has_name) {
+        // On failure the creator's app sends the name again next time.
+        match shared.store.name_group(&group, &n) {
+            Ok(s) => fresh = Some(s),
+            Err(e) => eprintln!("naming {}: {e}", &to_hex(&group)[..8]),
+        }
+    }
+
     let (tx, mut rx) = mpsc::unbounded_channel();
     let _ = tx.send(FromBroker::Welcome { observed });
     let serial = {
-        let mut b = broker.lock().expect("broker lock");
+        let mut b = shared.lock();
         if b.connections >= MAX_CONNECTIONS {
             conn.close(1u32.into(), b"broker full");
+            return;
+        }
+        if b.groups.get(&group).is_some_and(|g| g.members.len() >= MAX_MEMBERS && !g.members.contains_key(&me)) {
+            conn.close(1u32.into(), b"group full");
             return;
         }
         let serial = b.next_serial;
         b.next_serial += 1;
         let g = b.groups.entry(group).or_default();
-        if g.members.len() >= MAX_MEMBERS && !g.members.contains_key(&me) {
-            conn.close(1u32.into(), b"group full");
-            return;
+        if let Some(s) = fresh {
+            g.stored = s;
+            g.loaded = true;
         }
-        let named = g.name.is_none() && name.as_deref().map(clip).is_some_and(|n| !n.is_empty());
-        if named {
-            g.name = name.as_deref().map(clip);
-        }
-        let online = Online { presence: sanitize(presence), observed, tx, serial, conn: conn.clone() };
+        let online = Online { presence: sanitize(presence), observed, tx: tx.clone(), serial, conn: conn.clone() };
         if let Some(old) = g.members.insert(me, online) {
             // Same identity reconnected (new network, restart): the old
             // connection is stale.
             old.conn.close(0u32.into(), b"replaced");
         }
         b.connections += 1;
-        if named {
-            b.save();
-        }
         b.broadcast(&group);
         serial
     };
@@ -280,18 +226,41 @@ async fn serve(broker: Arc<Mutex<Broker>>, incoming: quinn::Incoming, open_group
             conn.close(2u32.into(), b"too many messages");
             break;
         }
-        broker.lock().expect("broker lock").handle(&group, me, msg);
+        match msg {
+            ToBroker::Join { .. } => {}
+            ToBroker::Presence(p) => {
+                let mut b = shared.lock();
+                if let Some(m) = b.groups.get_mut(&group).and_then(|g| g.members.get_mut(&me)) {
+                    m.presence = sanitize(p);
+                }
+                b.broadcast(&group);
+            }
+            ToBroker::CreateChannel(c) => {
+                let name = clip(&c.name);
+                if name.is_empty() {
+                    let _ = tx.send(FromBroker::Error("a channel needs a name".into()));
+                    continue;
+                }
+                let entry = ChannelEntry { owner: me, channel: Channel { id: c.id, name } };
+                let outcome = shared.store.create_channel(&group, &entry, MAX_CHANNELS);
+                shared.settle(&group, outcome, &tx);
+            }
+            ToBroker::DeleteChannel(id) => {
+                let outcome = shared.store.delete_channel(&group, me, id);
+                shared.settle(&group, outcome, &tx);
+            }
+        }
     }
     writer.abort();
 
-    let mut b = broker.lock().expect("broker lock");
+    let mut b = shared.lock();
     b.connections -= 1;
     if let Some(g) = b.groups.get_mut(&group) {
         if g.members.get(&me).is_some_and(|m| m.serial == serial) {
             g.members.remove(&me);
             println!("- {:016x} in {}", me, &to_hex(&group)[..8]);
         }
-        if g.members.is_empty() && !g.is_kept() {
+        if g.members.is_empty() {
             b.groups.remove(&group);
         } else {
             b.broadcast(&group);
@@ -308,26 +277,45 @@ fn bind_addr() -> SocketAddr {
     addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).copied().unwrap_or_else(|| panic!("BROKER_BIND {spec}: no address"))
 }
 
+/// Resolves on Ctrl-C, or on SIGTERM (how Docker and Kubernetes stop things).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 async fn main() {
     let data = PathBuf::from(std::env::var("BROKER_DATA").unwrap_or_else(|_| "broker-data".into()));
     std::fs::create_dir_all(&data).expect("data directory");
+
     let identity = Identity::load_or_create(&data.join("identity.bin")).expect("broker identity");
+    let db = data.join("broker.db");
+    let store = Store::open(&db).unwrap_or_else(|e| panic!("{}: {e}", db.display()));
     let addr = bind_addr();
     let mut config = tls::server_config(&identity, tls::BROKER_ALPN.to_vec(), tls::broker_transport());
     config.max_incoming(MAX_CONNECTIONS);
     let endpoint = quinn::Endpoint::server(config, addr).expect("bind broker socket");
     println!("discostu broker on {addr}, fingerprint {}", identity.fingerprint());
 
-    let broker = Arc::new(Mutex::new(Broker::load(&data)));
+    let shared = Arc::new(Shared { broker: Mutex::new(Broker { next_serial: 1, ..Default::default() }), store });
     let open_group = Group::from_code("").id;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             incoming = endpoint.accept() => match incoming {
-                Some(i) => { tokio::spawn(serve(broker.clone(), i, open_group)); }
+                Some(i) => { tokio::spawn(serve(shared.clone(), i, open_group)); }
                 None => break,
             },
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut shutdown => break,
         }
     }
     println!("shutting down");
@@ -335,24 +323,6 @@ async fn main() {
     let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_channels_from_before_names() {
-        let old = br#"{"ab": [{"owner": 7, "channel": {"id": 1, "name": "jam"}}]}"#;
-        let groups = parse_legacy(old).unwrap();
-        assert_eq!(groups["ab"].name, None);
-        assert_eq!(groups["ab"].channels[0].channel.name, "jam");
-        assert!(parse_store(old).is_none(), "the old layout isn't mistaken for the new one");
-    }
-
-    #[test]
-    fn store_roundtrip() {
-        let mut m = HashMap::new();
-        m.insert("cd".to_string(), Stored { name: Some("friends".into()), channels: Vec::new() });
-        let json = serde_json::to_vec(&m).unwrap();
-        assert_eq!(parse_store(&json).unwrap(), m);
-    }
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }

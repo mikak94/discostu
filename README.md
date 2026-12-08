@@ -122,8 +122,14 @@ self-signed; apps pin its fingerprint on first connect (Settings → Connection
 has "Trust new key" for when you redeploy with a new identity).
 
 Configuration: `BROKER_BIND` (default `0.0.0.0:47900`), `BROKER_DATA`
-(identity key and `groups.json`, default `./broker-data`; a `channels.json`
-from older brokers is read once and carried over).
+(default `./broker-data`): the identity key (`identity.bin`) and `broker.db`,
+an SQLite database of each group's name and channels. Who's online is only
+kept in memory.
+
+`migrate-json` (built alongside, and run before the broker in the Docker
+image) copies a `groups.json` or `channels.json` from older brokers into
+`broker.db` once and renames it to `*.migrated`. It's temporary: delete it
+and its Dockerfile line once production has migrated.
 
 ```
 cargo run -p discostu-broker                      # locally
@@ -135,7 +141,7 @@ by `.github/workflows/broker.yml` (needs the `FLY_API_TOKEN` repository
 secret: `fly tokens create deploy -a discostu-broker`).
 
 On Fly.io, UDP needs a dedicated IPv4 (`fly ips allocate-v4`) and binds
-`fly-global-services`; the identity and groups live on a volume
+`fly-global-services`; the identity and `broker.db` live on a volume
 (`fly volumes create broker_data -s 1`). The app's default broker is
 `discostu-broker.fly.dev`.
 
