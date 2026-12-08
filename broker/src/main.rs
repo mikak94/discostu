@@ -223,13 +223,6 @@ async fn serve(shared: Arc<Shared>, incoming: quinn::Incoming, open_group: Group
             Err(e) => eprintln!("loading {}: {e}", &to_hex(&group)[..8]),
         }
     }
-    // ONE-TIME (delete with migrate-json): channels copied from groups.json
-    // under this member's old 64-bit id become theirs again.
-    match shared.store.claim_legacy(&group, me) {
-        Ok(true) => fresh = shared.store.group(&group).ok().or(fresh),
-        Ok(false) => {}
-        Err(e) => eprintln!("claiming legacy channels in {}: {e}", &to_hex(&group)[..8]),
-    }
     let has_name = cached.or(fresh.as_ref().map(|s| s.name.is_some())).unwrap_or(false);
     if let Some(n) = name.as_deref().map(clip).filter(|n| !n.is_empty() && !has_name) {
         // On failure the creator's app sends the name again next time.

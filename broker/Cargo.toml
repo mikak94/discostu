@@ -2,14 +2,10 @@
 name = "discostu-broker"
 version.workspace = true
 edition.workspace = true
-# migrate-json is a one-time tool; `cargo run` means the broker.
-default-run = "discostu-broker"
 description = "discostu meeting point: presence, address exchange and channels for friends groups. Never relays media."
 
 [dependencies]
 discostu-proto.workspace = true
 quinn.workspace = true
 tokio.workspace = true
-serde.workspace = true
-serde_json = "1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

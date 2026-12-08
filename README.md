@@ -134,14 +134,6 @@ Configuration: `BROKER_BIND` (default `0.0.0.0:47900`), `BROKER_DATA`
 an SQLite database of each group's name and channels. Who's online is only
 kept in memory.
 
-`migrate-json` (built alongside, and run before the broker in the Docker
-image) copies a `groups.json` or `channels.json` from older brokers into
-`broker.db` once and renames it to `*.migrated`. Their channel owners are
-old 64-bit ids, so those channels stay undeletable until their owner next
-connects and the broker re-keys them to the full id (`Store::claim_legacy`).
-Both are temporary: delete them and the Dockerfile line once production has
-migrated.
-
 ```
 cargo run -p discostu-broker                      # locally
 fly deploy . --config broker/fly.toml --dockerfile broker/Dockerfile

@@ -1190,8 +1190,6 @@ dependencies = [
  "discostu-proto",
  "quinn",
  "rusqlite",
- "serde",
- "serde_json",
  "tokio",
 ]
 
