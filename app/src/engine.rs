@@ -950,7 +950,7 @@ impl Engine {
     pub fn start_share(&self, source: &Source) -> Result<Option<String>, String> {
         self.stop_share();
         let audio = self.cfg.lock().share_audio;
-        let (hub, warning) = Hub::start(source, audio, self.me)?;
+        let (hub, warning) = Hub::start(source, audio)?;
         *self.share.lock() = Some(hub);
         self.publish();
         Ok(warning)

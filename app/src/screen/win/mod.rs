@@ -26,7 +26,7 @@ use crate::audio::loopback::{self, Loopback};
 use crate::clock;
 use crate::net::Link;
 use crate::net::quic::BlockingSend;
-use crate::protocol::{self, PeerId, ShareInfo};
+use crate::protocol::{self, ShareInfo};
 use capture::{Target, Wgc};
 use d3d::{D3d, SendCell};
 use encoder::{EncodedFrame, Encoder};
@@ -74,7 +74,7 @@ fn bitrate(w: u32, h: u32) -> u32 {
 }
 
 impl VideoHub {
-    pub fn start(source: &Source, share_audio: bool, me: PeerId) -> Result<Arc<Self>, String> {
+    pub fn start(source: &Source, share_audio: bool) -> Result<Arc<Self>, String> {
         let d3d = D3d::new().map_err(|e| format!("Direct3D: {e}"))?;
         let target = match source.kind {
             super::SourceKind::Monitor { handle } => Target::Monitor(handle),
@@ -192,7 +192,7 @@ impl VideoHub {
                     // volume boosts): round peaks off rather than clip them flat.
                     block.push(crate::audio::dsp::soft_limit(s));
                     if block.len() == crate::audio::STEREO_BLOCK {
-                        protocol::write_stream(&mut packet, me, seq, &block);
+                        protocol::write_stream(&mut packet, seq, &block);
                         seq = seq.wrapping_add(1);
                         for (_, link) in targets.lock().expect("targets").iter() {
                             link.send(&packet);

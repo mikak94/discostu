@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use crate::clock;
 use crate::net::Link;
 use crate::net::quic::{BlockingRecv, BlockingSend};
-use crate::protocol::{self, PeerId, ShareInfo};
+use crate::protocol::{self, ShareInfo};
 use codec::{Cursor, Message, Rect};
 pub use tiles::ShareHub;
 
@@ -104,14 +104,10 @@ pub struct HubStats {
 
 impl Hub {
     /// Starts sharing. Returns a warning when it had to fall back.
-    pub fn start(
-        source: &Source,
-        share_audio: bool,
-        me: PeerId,
-    ) -> Result<(Hub, Option<String>), String> {
+    pub fn start(source: &Source, share_audio: bool) -> Result<(Hub, Option<String>), String> {
         #[cfg(windows)]
         {
-            match win::VideoHub::start(source, share_audio, me) {
+            match win::VideoHub::start(source, share_audio) {
                 Ok(h) => return Ok((Hub::Video(h), None)),
                 Err(e) if source.is_window() => return Err(e),
                 Err(e) => {
@@ -123,7 +119,7 @@ impl Hub {
         }
         #[cfg(not(windows))]
         {
-            let _ = (share_audio, me);
+            let _ = share_audio;
             Ok((Self::start_tiles(source)?, None))
         }
     }
