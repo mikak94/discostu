@@ -36,8 +36,14 @@ Everything runs over **QUIC** (quinn) on one UDP port (47802):
 **Groups.** A friends group has a name and a random code
 (`XXXX-XXXX-XXXX-XXXX`, 80 bits). Make one with **+** at the bottom of the
 group rail (the strip on the far left), give it a name, and send the code to
-friends; they paste it in the same place. You can be in several groups and
+friends; they paste it in the same place. Only codes the app made are
+accepted: made-up ones like `TEST-TEST-TEST-TEST` would be easy to guess,
+and the code is all that keeps a group private. You can be in several groups and
 switch between them in the rail; you're connected to one at a time.
+
+Everyone's id is 128 bits of their certificate's SHA-256, and TLS proves
+they hold that certificate's key, so passing as someone else would take
+about 2^128 tries.
 
 Peers prove they know the code with an HMAC over the TLS session's exported
 keying material, which ties the proof to that one connection: nobody can
@@ -119,11 +125,22 @@ one playing; pads go out even while you're muted.
 each group's name and channels, nothing else. It never sees group codes (only a hash),
 never relays media, and can't impersonate peers. Its own certificate is
 self-signed; apps pin its fingerprint on first connect (Settings → Connection
-has "Trust new key" for when you redeploy with a new identity).
+has "Trust new key" for when you redeploy with a new identity). It takes at
+most 2000 connections, 16 per address (an IPv4 address or IPv6 /64), so
+nobody can fill it with throwaway identities.
 
 Configuration: `BROKER_BIND` (default `0.0.0.0:47900`), `BROKER_DATA`
-(identity key and `groups.json`, default `./broker-data`; a `channels.json`
-from older brokers is read once and carried over).
+(default `./broker-data`): the identity key (`identity.bin`) and `broker.db`,
+an SQLite database of each group's name and channels. Who's online is only
+kept in memory.
+
+`migrate-json` (built alongside, and run before the broker in the Docker
+image) copies a `groups.json` or `channels.json` from older brokers into
+`broker.db` once and renames it to `*.migrated`. Their channel owners are
+old 64-bit ids, so those channels stay undeletable until their owner next
+connects and the broker re-keys them to the full id (`Store::claim_legacy`).
+Both are temporary: delete them and the Dockerfile line once production has
+migrated.
 
 ```
 cargo run -p discostu-broker                      # locally
@@ -135,7 +152,7 @@ by `.github/workflows/broker.yml` (needs the `FLY_API_TOKEN` repository
 secret: `fly tokens create deploy -a discostu-broker`).
 
 On Fly.io, UDP needs a dedicated IPv4 (`fly ips allocate-v4`) and binds
-`fly-global-services`; the identity and groups live on a volume
+`fly-global-services`; the identity and `broker.db` live on a volume
 (`fly volumes create broker_data -s 1`). The app's default broker is
 `discostu-broker.fly.dev`.
 
@@ -202,8 +219,8 @@ so give the second instance WASAPI:
 
 ```
 cargo run -p discostu-broker                       # BROKER_BIND=127.0.0.1:47900
-DISCOSTU_PROFILE=a discostu --headless --broker 127.0.0.1 --group TEST-TEST-TEST-TEST --create-channel jam --share
-DISCOSTU_PROFILE=b discostu --headless --broker 127.0.0.1 --group TEST-TEST-TEST-TEST --join-any --watch --leave-after 20
+DISCOSTU_PROFILE=a discostu --headless --broker 127.0.0.1 --group K7QM-2XRB-WN4D-HZ8P --create-channel jam --share
+DISCOSTU_PROFILE=b discostu --headless --broker 127.0.0.1 --group K7QM-2XRB-WN4D-HZ8P --join-any --watch --leave-after 20
 discostu --headless --broker 127.0.0.1 --new-group "Jam crew"   # prints the new code
 discostu --headless --share-window "visual studio code"
 DISCOSTU_PROFILE=a discostu --headless --add-pad boing.mp3          # adds it to the group's soundpad
@@ -211,8 +228,8 @@ DISCOSTU_PROFILE=a discostu --headless --join-any --pad builtin:airhorn --pad-at
 discostu --audio-devices                           # periods, formats, ASIO drivers
 ```
 
-Peers only talk to the same protocol version (currently 4, part of the QUIC
-ALPN), and apps to the same broker protocol (`discostu-broker/2`), so update
+Peers only talk to the same protocol version (currently 5, part of the QUIC
+ALPN), and apps to the same broker protocol (`discostu-broker/3`), so update
 every machine and the broker together.
 
 `cargo test --workspace` covers the DSP, the resampler, the jitter buffer,

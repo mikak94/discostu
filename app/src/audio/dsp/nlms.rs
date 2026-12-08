@@ -15,7 +15,7 @@ pub struct Nlms {
 
 impl Nlms {
     pub fn new(taps: usize) -> Self {
-        assert!(taps > 0 && taps % 8 == 0, "taps must be a positive multiple of 8");
+        assert!(taps > 0 && taps.is_multiple_of(8), "taps must be a positive multiple of 8");
         Self {
             taps,
             w: vec![0.0; taps],

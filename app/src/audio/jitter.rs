@@ -474,7 +474,7 @@ mod tests {
         let mut jb = Jb::new(1);
         // Ramp signal so a seam would show up as a jump.
         let mut seq = 0u32;
-        let mut push = |jb: &mut Jb, seq: &mut u32| {
+        let push = |jb: &mut Jb, seq: &mut u32| {
             let base = *seq as f32 * BLOCK as f32;
             jb.push(*seq, std::array::from_fn(|i| (base + i as f32) * 1e-4), *seq as u64 * 2500);
             *seq += 1;

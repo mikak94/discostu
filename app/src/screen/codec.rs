@@ -281,6 +281,8 @@ pub struct FrameHeader {
     pub cursor: Cursor,
 }
 
+// Read by the Windows decoder only.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct H264<'a> {
     pub width: usize,
     pub height: usize,
@@ -293,6 +295,7 @@ pub struct H264<'a> {
 pub enum Message<'a> {
     Frame(FrameHeader, Vec<TileRef<'a>>),
     Cursor(Cursor),
+    #[cfg_attr(not(windows), allow(dead_code))]
     H264(H264<'a>),
 }
 
@@ -403,7 +406,7 @@ mod tests {
         Frame { width: w, height: h, rgba, captured_us: 0 }
     }
 
-    fn apply(msg: &[u8], canvas: &mut Vec<u8>, w: usize, h: usize) {
+    fn apply(msg: &[u8], canvas: &mut [u8], w: usize, h: usize) {
         let Some(Message::Frame(hdr, tiles)) = parse(msg) else { panic!("bad message") };
         assert_eq!((hdr.width, hdr.height), (w, h));
         for t in tiles {
@@ -420,7 +423,7 @@ mod tests {
     fn lossless_ui_roundtrip_and_delta() {
         let (w, h) = (200, 130); // non-multiple of tile size on purpose
         let ui = |x: usize, y: usize| {
-            if (x / 7 + y / 11) % 2 == 0 { [30, 30, 40] } else { [230, 230, 240] }
+            if (x / 7 + y / 11).is_multiple_of(2) { [30, 30, 40] } else { [230, 230, 240] }
         };
         let f1 = AnalyzedFrame::new(frame(w, h, ui), 1);
         let mut known = Vec::new();

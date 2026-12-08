@@ -1114,8 +1114,9 @@ impl App {
             .spacing(10)
             .align_y(Alignment::Center),
             text(format!(
-                "{} · jitter {:.2} ms → buffer {:.1} ms · lost {} of {} · late bursts {}",
-                format!("{} {}", p.path, p.addr),
+                "{} {} · jitter {:.2} ms → buffer {:.1} ms · lost {} of {} · late bursts {}",
+                p.path,
+                p.addr,
                 p.jitter.jitter_us / 1000.0,
                 jitter_ms,
                 p.net.expected - p.net.received,
@@ -2176,14 +2177,15 @@ impl App {
 // --- small components -----------------------------------------------------
 
 /// `glow`: the speaking border, see [`App::glow`].
-fn avatar<'a>(id: u64, name: &str, size: f32, glow: f32) -> El<'a> {
+fn avatar<'a>(id: PeerId, name: &str, size: f32, glow: f32) -> El<'a> {
     let initial = name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_else(|| "?".into());
     container(text(initial).size(size * 0.42).font(BOLD))
         .width(size)
         .height(size)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(theme::avatar(avatar_color(id), glow, size))
+        // The low half is the id older versions used: everyone keeps their colour.
+        .style(theme::avatar(avatar_color(id as u64), glow, size))
         .into()
 }
 
@@ -2209,7 +2211,7 @@ fn initials(name: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn participant<'a>(
-    id: u64,
+    id: PeerId,
     name: &str,
     subtitle: &str,
     glow: f32,

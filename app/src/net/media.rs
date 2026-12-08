@@ -17,8 +17,8 @@ pub fn spawn_pinger(engine: Arc<Engine>) {
     thread::Builder::new().name("ping".into()).spawn(move || ping(engine)).expect("spawn pinger");
 }
 
-/// Handles one peer's datagrams until its connection closes. The sender
-/// field in each datagram is ignored: the connection says who it is.
+/// Handles one peer's datagrams until its connection closes. Datagrams
+/// don't name a sender: the connection says who it is.
 pub async fn receive(engine: Arc<Engine>, peer: Arc<Peer>) {
     let mut out = Vec::with_capacity(64);
     let link = peer.link();
@@ -34,7 +34,7 @@ pub async fn receive(engine: Arc<Engine>, peer: Arc<Peer>) {
                 engine.audio.receive_pad(peer.id, seq, samples);
             }
             Some(Datagram::Ping { t0 }) => {
-                protocol::write_pong(&mut out, engine.me, t0, clock::now_us());
+                protocol::write_pong(&mut out, t0, clock::now_us());
                 link.send(&out);
             }
             Some(Datagram::Pong { t0, t_remote, .. }) => {
@@ -67,7 +67,7 @@ fn ping(engine: Arc<Engine>) {
         let now = clock::now_us();
         let peers: Vec<_> = engine.peers.read().values().cloned().collect();
         for p in peers {
-            protocol::write_ping(&mut out, engine.me, now);
+            protocol::write_ping(&mut out, now);
             p.link().send(&out);
         }
     }

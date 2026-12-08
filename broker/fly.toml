@@ -21,7 +21,7 @@ kill_timeout = 5
   [[services.ports]]
     port = 47900
 
-# Identity key and channel list survive restarts and redeploys.
+# Identity key and broker.db (groups and channels) survive restarts and redeploys.
 [mounts]
   source = "broker_data"
   destination = "/data"

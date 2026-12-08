@@ -79,10 +79,12 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     ctx.finish().as_ref().try_into().expect("32 bytes")
 }
 
-/// The id a certificate stands for.
+/// The id a certificate stands for: 128 bits of its SHA-256, so passing as
+/// someone else means finding a certificate that matches theirs (about
+/// 2^128 tries). The low 64 bits are the id older versions used.
 pub fn peer_id(cert: &[u8]) -> PeerId {
     let h = sha256(&[cert]);
-    u64::from_le_bytes(h[..8].try_into().expect("8 bytes")).max(1)
+    u128::from_le_bytes(h[..16].try_into().expect("16 bytes")).max(1)
 }
 
 /// Full SHA-256 of a certificate, hex.
@@ -141,12 +143,29 @@ pub fn normalize(code: &str) -> String {
         .collect()
 }
 
+/// Letters in a code: 16 from [`CODE_ALPHABET`], 80 bits when random.
+pub const CODE_LEN: usize = 16;
+
+/// Whether `code` (normalized) could have come from [`new_code`]. Codes are
+/// the only thing keeping a group private, so made-up ones ("TESTTEST…")
+/// are refused: the right length and alphabet, and not so repetitive that
+/// it can't be random (a random code has about 13 different letters;
+/// fewer than 7 happens 1.5 times in a million, and [`new_code`] skips those).
+pub fn is_valid_code(code: &str) -> bool {
+    let distinct: std::collections::HashSet<u8> = code.bytes().collect();
+    code.len() == CODE_LEN && code.bytes().all(|c| CODE_ALPHABET.contains(&c)) && distinct.len() >= 7
+}
+
 /// A fresh 80-bit code, shown as `XXXX-XXXX-XXXX-XXXX`.
 pub fn new_code() -> String {
-    let mut bytes = [0u8; 16];
-    ring::rand::SystemRandom::new().fill(&mut bytes).expect("system randomness");
-    let chars: Vec<char> = bytes.iter().map(|b| CODE_ALPHABET[(*b & 31) as usize] as char).collect();
-    chars.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-")
+    loop {
+        let mut bytes = [0u8; CODE_LEN];
+        ring::rand::SystemRandom::new().fill(&mut bytes).expect("system randomness");
+        let code: String = bytes.iter().map(|b| CODE_ALPHABET[(*b & 31) as usize] as char).collect();
+        if is_valid_code(&code) {
+            return pretty_code(&code);
+        }
+    }
 }
 
 /// `XXXX-XXXX-…` for display.
@@ -186,5 +205,27 @@ mod tests {
         assert!(!g.verify(&ekm, 43, &p), "proof is bound to the prover");
         assert!(!g.verify(&[8u8; 32], 42, &p), "proof is bound to the session");
         assert!(!Group::from_code("other").verify(&ekm, 42, &p));
+    }
+
+    #[test]
+    fn only_made_codes_pass() {
+        for _ in 0..1000 {
+            assert!(is_valid_code(&normalize(&new_code())));
+        }
+        assert!(is_valid_code("K7QM2XRBWN4DHZ8P"));
+        assert!(!is_valid_code("TESTTESTTESTTEST"), "too repetitive to be random");
+        assert!(!is_valid_code("K7QM2XRBWN4DHZ8"), "too short");
+        assert!(!is_valid_code("K7QM2XRBWN4DHZ8PA"), "too long");
+        assert!(!is_valid_code("K7QM2XRBWN4DHZ80"), "0 isn't in the alphabet");
+        assert!(!is_valid_code("K7QM2XRBWN4DHZ8O"), "neither is O");
+    }
+
+    #[test]
+    fn wide_id_extends_the_old_one() {
+        let cert = Identity::generate().cert;
+        let h = sha256(&[&cert]);
+        let old = u64::from_le_bytes(h[..8].try_into().unwrap()).max(1);
+        assert_eq!(peer_id(&cert) as u64, old, "the low half is the 64-bit id older versions used");
+        assert!(peer_id(&cert) >> 64 != 0);
     }
 }
