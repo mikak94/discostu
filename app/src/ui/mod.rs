@@ -2290,19 +2290,25 @@ fn switch_row<'a>(title: &'static str, note: String, on: bool, t: Toggle) -> El<
     .into()
 }
 
+/// One-way delay to a peer (half the round trip). Whole milliseconds once
+/// it's past 10 ms: internet paths wobble by more than the decimals.
 fn latency(rtt_us: u64) -> String {
-    if rtt_us == 0 {
-        "measuring…".into()
-    } else {
-        format!("{:.2} ms", rtt_us as f32 / 2000.0)
+    let ms = rtt_us as f32 / 2000.0;
+    match rtt_us {
+        0 => "measuring…".into(),
+        _ if ms < 10.0 => format!("{ms:.1} ms"),
+        _ => format!("{ms:.0} ms"),
     }
 }
 
+/// Colours the one-way delay for voice over the internet. Green covers the
+/// same country or continent, amber a long or intercontinental path where
+/// people start talking over each other, red where conversation drags.
 fn latency_color(rtt_us: u64) -> Color {
-    match rtt_us {
-        0 => FAINT,
-        r if r < 2_000 => GREEN,
-        r if r < 10_000 => AMBER,
+    match rtt_us / 2000 {
+        _ if rtt_us == 0 => FAINT,
+        ms if ms < 50 => GREEN,
+        ms if ms < 125 => AMBER,
         _ => RED,
     }
 }
