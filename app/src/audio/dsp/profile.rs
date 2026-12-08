@@ -238,11 +238,11 @@ impl VoiceProfile {
         // Running mean at first, then a slow EMA (~10 min of speech) so the
         // profile follows mic/room changes without forgetting the voice.
         let a = (1.0 / self.frames as f32).max(1.0 / (600.0 * FRAMES_PER_SECOND));
-        for i in 0..BANDS {
-            let d = s[i] - self.mean[i];
-            self.mean[i] += a * d;
-            self.var[i] += a * (d * d - self.var[i]);
-            self.var[i] = self.var[i].clamp(1.0, 400.0);
+        for ((mean, var), &s) in self.mean.iter_mut().zip(self.var.iter_mut()).zip(s.iter()) {
+            let d = s - *mean;
+            *mean += a * d;
+            *var += a * (d * d - *var);
+            *var = var.clamp(1.0, 400.0);
         }
     }
 

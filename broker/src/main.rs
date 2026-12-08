@@ -17,7 +17,7 @@
 mod store;
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,6 +32,10 @@ use store::{Store, StoreError, Stored};
 use tokio::sync::mpsc;
 
 const MAX_CONNECTIONS: usize = 2000;
+/// Connections from one address (an IPv4 address, or an IPv6 /64, which one
+/// user typically controls), so nobody can fill the broker with throwaway
+/// identities. A household behind one router stays far below it.
+const MAX_PER_ADDRESS: usize = 16;
 /// Messages per connection per 10 s before it's dropped as abusive.
 const MAX_RATE: u32 = 200;
 
@@ -60,6 +64,49 @@ struct Broker {
     groups: HashMap<GroupId, GroupState>,
     next_serial: u64,
     connections: usize,
+    /// Open connections per address ([`address_key`]).
+    per_address: HashMap<IpAddr, usize>,
+}
+
+/// What [`MAX_PER_ADDRESS`] counts by: the address itself for IPv4, its /64
+/// for IPv6.
+fn address_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !(u64::MAX as u128)).into()),
+        v4 => v4,
+    }
+}
+
+/// One connection counted against its address; released when dropped, so
+/// every way out of [`serve`] gives the slot back.
+struct AddressSlot {
+    shared: Arc<Shared>,
+    key: IpAddr,
+}
+
+impl AddressSlot {
+    fn take(shared: &Arc<Shared>, ip: IpAddr) -> Option<Self> {
+        let key = address_key(ip);
+        let mut b = shared.lock();
+        let n = b.per_address.entry(key).or_default();
+        if *n >= MAX_PER_ADDRESS {
+            return None;
+        }
+        *n += 1;
+        Some(Self { shared: shared.clone(), key })
+    }
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let mut b = self.shared.lock();
+        if let Some(n) = b.per_address.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                b.per_address.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl Broker {
@@ -148,6 +195,13 @@ async fn serve(shared: Arc<Shared>, incoming: quinn::Incoming, open_group: Group
     let Ok(conn) = incoming.await else { return };
     let Some(me) = tls::remote_id(&conn) else { return };
     let observed = unmap(conn.remote_address());
+    // Counted once the handshake is done: by then the client has shown it
+    // receives at this address, so a forged source address can't use up
+    // someone else's allowance.
+    let Some(_slot) = AddressSlot::take(&shared, observed.ip()) else {
+        conn.close(1u32.into(), b"too many connections from your address");
+        return;
+    };
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await else {
         return;
     };
@@ -168,6 +222,13 @@ async fn serve(shared: Arc<Shared>, incoming: quinn::Incoming, open_group: Group
             Ok(s) => fresh = Some(s),
             Err(e) => eprintln!("loading {}: {e}", &to_hex(&group)[..8]),
         }
+    }
+    // ONE-TIME (delete with migrate-json): channels copied from groups.json
+    // under this member's old 64-bit id become theirs again.
+    match shared.store.claim_legacy(&group, me) {
+        Ok(true) => fresh = shared.store.group(&group).ok().or(fresh),
+        Ok(false) => {}
+        Err(e) => eprintln!("claiming legacy channels in {}: {e}", &to_hex(&group)[..8]),
     }
     let has_name = cached.or(fresh.as_ref().map(|s| s.name.is_some())).unwrap_or(false);
     if let Some(n) = name.as_deref().map(clip).filter(|n| !n.is_empty() && !has_name) {
@@ -207,7 +268,7 @@ async fn serve(shared: Arc<Shared>, incoming: quinn::Incoming, open_group: Group
         b.broadcast(&group);
         serial
     };
-    println!("+ {:016x} in {} from {observed}", me, &to_hex(&group)[..8]);
+    println!("+ {:032x} in {} from {observed}", me, &to_hex(&group)[..8]);
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -258,7 +319,7 @@ async fn serve(shared: Arc<Shared>, incoming: quinn::Incoming, open_group: Group
     if let Some(g) = b.groups.get_mut(&group) {
         if g.members.get(&me).is_some_and(|m| m.serial == serial) {
             g.members.remove(&me);
-            println!("- {:016x} in {}", me, &to_hex(&group)[..8]);
+            println!("- {:032x} in {}", me, &to_hex(&group)[..8]);
         }
         if g.members.is_empty() {
             b.groups.remove(&group);
@@ -325,4 +386,35 @@ async fn main() {
 
 fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_counts_by_prefix() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(address_key(a), address_key(b), "same /64");
+        assert_ne!(address_key(a), address_key(c));
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(address_key(v4), v4);
+    }
+
+    #[test]
+    fn address_slots_are_capped_and_given_back() {
+        let dir = std::env::temp_dir().join(format!("discostu-broker-test-{}", discostu_proto::identity::random_u64()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Arc::new(Shared { broker: Mutex::new(Broker::default()), store: Store::open(&dir.join("b.db")).unwrap() });
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let slots: Vec<_> = (0..MAX_PER_ADDRESS).map(|_| AddressSlot::take(&shared, ip).unwrap()).collect();
+        assert!(AddressSlot::take(&shared, ip).is_none(), "full");
+        assert!(AddressSlot::take(&shared, "203.0.113.8".parse().unwrap()).is_some(), "other addresses unaffected");
+        drop(slots);
+        assert!(shared.lock().per_address.is_empty(), "every slot given back");
+        assert!(AddressSlot::take(&shared, ip).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

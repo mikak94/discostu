@@ -158,8 +158,6 @@ impl PeerAudio {
 }
 
 pub struct AudioShared {
-    me: PeerId,
-
     peers: RwLock<Vec<Arc<PeerAudio>>>,
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
@@ -230,11 +228,9 @@ pub struct AudioSettings {
 }
 
 impl AudioShared {
-    pub fn start(me: PeerId, settings: AudioSettings) -> Arc<Self> {
+    pub fn start(settings: AudioSettings) -> Arc<Self> {
         let (io_tx, io_rx) = crossbeam_channel::bounded(2);
         let shared = Arc::new(Self {
-            me,
-
             peers: RwLock::new(Vec::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),

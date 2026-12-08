@@ -4,7 +4,9 @@
 //! Copies `groups.json` (or the older `channels.json`) from `BROKER_DATA`
 //! into `broker.db`, then renames the file to `*.migrated` so it never runs
 //! twice. Safe to repeat after a failure: names stick and channels that are
-//! already there are skipped.
+//! already there are skipped. Owners in the file are old 64-bit peer ids;
+//! their channels are marked legacy until the owner next connects (see
+//! `Store::claim_legacy`, also to be deleted).
 
 #[allow(dead_code)]
 #[path = "../store.rs"]
@@ -13,8 +15,15 @@ mod store;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use discostu_proto::broker::ChannelEntry;
+use discostu_proto::wire::Channel;
 use serde::Deserialize;
+
+/// A channel as older brokers kept it: owned by a 64-bit peer id.
+#[derive(Deserialize)]
+struct ChannelEntry {
+    owner: u64,
+    channel: Channel,
+}
 
 #[derive(Deserialize)]
 struct Group {
@@ -39,7 +48,7 @@ fn main() {
             named += 1;
         }
         for e in &g.channels {
-            store.create_channel(&id, e, usize::MAX).unwrap_or_else(|e| fail(&e.to_string()));
+            store.import_legacy_channel(&id, e.owner, &e.channel).unwrap_or_else(|e| fail(&e.to_string()));
             channels += 1;
         }
     }

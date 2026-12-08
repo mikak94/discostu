@@ -121,6 +121,7 @@ impl Counters {
 /// Buffer sizes tried in "auto" mode, smallest first.
 const AUTO_ASIO: [u32; 3] = [64, 128, 256];
 /// WASAPI exclusive periods tried in order, as multiples of the device minimum.
+#[cfg(windows)]
 const AUTO_EXCLUSIVE: [u32; 3] = [1, 2, 4];
 
 pub fn asio_available() -> bool {
@@ -480,7 +481,7 @@ where
 {
     let inv = 1.0 / a.channels as f32;
     device.build_input_stream::<T, _, _>(
-        config.clone(),
+        *config,
         move |data: &[T], _| {
             a.counters.input_period.store(data.len() / a.channels, Ordering::Relaxed);
             for frame in data.chunks_exact(a.channels) {
@@ -548,7 +549,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     device.build_output_stream::<T, _, _>(
-        config.clone(),
+        *config,
         move |data: &mut [T], _| {
             counters.output_period.store(data.len() / channels, Ordering::Relaxed);
             counters.note_read(cons.slots() / 2, data.len() / channels);

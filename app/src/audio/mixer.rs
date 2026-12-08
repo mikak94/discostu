@@ -506,13 +506,13 @@ impl Mixer {
         let silent = !live;
         let out: &[f32] = if silent { &[0.0; BLOCK] } else { mic };
         let flags = if !silent && open && speaking { protocol::AUDIO_FLAG_VOICE } else { 0 };
-        protocol::write_audio(&mut self.packet, sh.me, self.seq, clock::now_us(), flags, out);
+        protocol::write_audio(&mut self.packet, self.seq, clock::now_us(), flags, out);
         let sent: Block = if silent { [0.0; BLOCK] } else { *mic };
         self.seq = self.seq.wrapping_add(1);
         // Our soundpad goes out even while muted: pressing a pad is deliberate.
         let pad = self.next_pad_block();
         if let Some(b) = &pad {
-            protocol::write_pad(&mut self.pad_packet, sh.me, self.pad_seq, b);
+            protocol::write_pad(&mut self.pad_packet, self.pad_seq, b);
             self.pad_seq = self.pad_seq.wrapping_add(1);
         }
 
@@ -587,7 +587,7 @@ impl Mixer {
                     pd.room.push(&[0.0; BLOCK], &[0.0; BLOCK]);
                 }
                 pd.room_tick += 1;
-                if pd.room_tick % 40 == 0 {
+                if pd.room_tick.is_multiple_of(40) {
                     pd.room.update();
                     let found = pd.room.delay().is_some() && pd.room.confidence() > 0.55;
                     pd.room_score += 0.1 * ((found as u8 as f32) - pd.room_score);

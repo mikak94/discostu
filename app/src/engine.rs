@@ -298,7 +298,6 @@ impl Engine {
             .map_err(|e| format!("identity: {e}"))?;
         let net = quic::Net::start(&identity).map_err(|e| format!("network: {e}"))?;
         let audio = AudioShared::start(
-            identity.id,
             AudioSettings {
                 spec: device_spec(&cfg),
                 stream_volume: cfg.stream_volume,
@@ -707,8 +706,10 @@ impl Engine {
     /// Adds the group with this code (a friend sent it) and switches to it.
     pub fn join_group(&self, code: &str) -> Result<(), String> {
         let code = identity::normalize(code);
-        if code.len() < 8 {
-            return Err("that doesn't look like a group code".into());
+        if !identity::is_valid_code(&code) {
+            // Codes are a group's only lock: only ones the app made are
+            // accepted, never made-up ones like TEST-TEST-TEST-TEST.
+            return Err("that isn't a group code: they're 16 letters and digits like K7QM-2XRB-WN4D-HZ8P, made by \"New group\"".into());
         }
         {
             let mut cfg = self.cfg.lock();

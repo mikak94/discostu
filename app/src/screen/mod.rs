@@ -30,6 +30,8 @@ pub use tiles::ShareHub;
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourceKind {
     Monitor { handle: isize },
+    // Window sharing exists on Windows only.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Window { handle: isize, pid: u32 },
 }
 
@@ -336,6 +338,8 @@ impl Meter {
 fn receive(mut stream: BlockingRecv, sink: Arc<VideoSink>, offset: Arc<AtomicI64>) {
     let mut buf = Vec::new();
     let mut m = Meter { window_start: Instant::now(), frames: 0, bytes: 0, latency: 0.0, encode: 0.0, decode: 0.0 };
+    // Becomes "h264" when a Windows decoder takes over.
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut codec_name = "tiles";
     #[cfg(windows)]
     let mut decoder: Option<win::decoder::Decoder> = None;

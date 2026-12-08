@@ -3,7 +3,7 @@
 //!
 //! Threads (plain OS threads unless noted; the UI runs on iced's executor):
 //! - `net` (tokio)     QUIC endpoint: peer connections, voice datagrams,
-//!                     broker client, router port mapping
+//!   broker client, router port mapping
 //! - `net::media`      clock pings
 //! - `audio` device    owns the cpal streams
 //! - `audio` dsp       2.5 ms tick: AEC, gate, voice profile, mixing, crosstalk cancel

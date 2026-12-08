@@ -312,7 +312,7 @@ impl shader::Primitive for Primitive {
         let y0 = (bounds.height - dh) / 2.0;
         let ndc_x = |x: f32| x / bounds.width * 2.0 - 1.0;
         let ndc_y = |y: f32| 1.0 - y / bounds.height * 2.0;
-        let sf = viewport.scale_factor() as f32;
+        let sf = viewport.scale_factor();
         let uniforms = Uniforms {
             rect: [ndc_x(x0), ndc_y(y0), ndc_x(x0 + dw), ndc_y(y0 + dh)],
             size: [dw * sf, dh * sf, self.radius * sf, 0.0],
