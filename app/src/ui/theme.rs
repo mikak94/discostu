@@ -182,17 +182,11 @@ pub fn card(_: &Theme) -> container::Style {
     }
 }
 
-/// A participant tile. `glow` (0..1) fades the speaking highlight in and
-/// out; `pulse` (0..1) makes it breathe while they talk.
-pub fn tile(glow: f32, pulse: f32) -> impl Fn(&Theme) -> container::Style {
+/// A participant tile. `glow` (0..1) turns its border green while they talk.
+pub fn tile(glow: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(SURFACE.into()),
-        border: Border { color: mix(BORDER, alpha(GREEN, 0.9), glow), width: 1.0 + glow, radius: 20.0.into() },
-        shadow: Shadow {
-            color: alpha(GREEN, (0.18 + 0.14 * pulse) * glow),
-            offset: Vector::ZERO,
-            blur_radius: (16.0 + 14.0 * pulse) * glow,
-        },
+        border: Border { color: mix(BORDER, GREEN, glow), width: 2.0, radius: 20.0.into() },
         ..Default::default()
     }
 }
@@ -235,21 +229,16 @@ pub fn modal(_: &Theme) -> container::Style {
     }
 }
 
-/// A round avatar. `glow` (0..1) fades the speaking ring in and out;
-/// `pulse` (0..1) makes its halo breathe while they talk.
-pub fn avatar(bg: Color, glow: f32, pulse: f32, size: f32) -> impl Fn(&Theme) -> container::Style {
+/// A round avatar. `glow` (0..1) turns its ring green while they talk;
+/// the ring keeps its width, so nothing moves.
+pub fn avatar(bg: Color, glow: f32, size: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(bg.into()),
         text_color: Some(BG),
         border: Border {
-            color: alpha(GREEN, glow),
-            width: (size * 0.075).clamp(2.0, 4.0) * glow,
+            color: mix(bg, GREEN, glow),
+            width: (size * 0.06).clamp(2.0, 3.0),
             radius: (size / 2.0).into(),
-        },
-        shadow: Shadow {
-            color: alpha(GREEN, (0.30 + 0.30 * pulse) * glow),
-            offset: Vector::ZERO,
-            blur_radius: size * (0.25 + 0.30 * pulse) * glow,
         },
         ..Default::default()
     }

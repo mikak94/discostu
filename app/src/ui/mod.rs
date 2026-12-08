@@ -42,10 +42,8 @@ const GROUP_NAME_INPUT: &str = "group-name";
 const SOUND_FILES: [&str; 9] = ["mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "mp4", "wave"];
 /// Redraw rate while something animates (otherwise the UI ticks at 20 Hz).
 const ANIMATION_FRAME: Duration = Duration::from_millis(16);
-/// How long the speaking ring takes to appear or fade.
-const RING_FADE: Duration = Duration::from_millis(220);
-/// Breaths per second of the speaking halo.
-const PULSE_HZ: f32 = 1.4;
+/// How long a speaking border takes to turn green or back.
+const RING_FADE: Duration = Duration::from_millis(120);
 
 pub fn run() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
@@ -131,7 +129,6 @@ struct App {
     armed_leave: Option<String>,
     /// Time of the frame being drawn; animations are evaluated at it.
     now: Instant,
-    started: Instant,
     /// Everyone's speaking ring (us included), fading in and out.
     rings: HashMap<PeerId, Animation<bool>>,
     /// Our mic meter.
@@ -276,7 +273,6 @@ impl App {
                 armed_delete: None,
                 armed_leave: None,
                 now: Instant::now(),
-                started: Instant::now(),
                 rings: HashMap::new(),
                 vu: vu::Ballistics::default(),
                 pad_open: false,
@@ -336,9 +332,9 @@ impl App {
         }
     }
 
-    /// Something on screen is moving: a ring fading or breathing, or the meter.
+    /// Something on screen is moving: a speaking border changing colour, or the meter.
     fn animating(&self) -> bool {
-        self.vu.is_moving() || self.rings.values().any(|r| r.value() || r.is_animating(self.now))
+        self.vu.is_moving() || self.rings.values().any(|r| r.is_animating(self.now))
     }
 
     /// Advances the animations to now. The meter reads the mic level itself
@@ -369,16 +365,13 @@ impl App {
         }
     }
 
-    /// How lit someone's speaking ring is (0..1), and the halo's breath (0..1).
-    fn glow(&self, id: PeerId) -> (f32, f32) {
-        let glow = self.rings.get(&id).map_or(0.0, |r| r.interpolate(0.0f32, 1.0, self.now));
-        let t = self.now.saturating_duration_since(self.started).as_secs_f32();
-        (glow, 0.5 + 0.5 * (t * PULSE_HZ * std::f32::consts::TAU).sin())
+    /// How green someone's speaking border is (0..1).
+    fn glow(&self, id: PeerId) -> f32 {
+        self.rings.get(&id).map_or(0.0, |r| r.interpolate(0.0f32, 1.0, self.now))
     }
 
     fn avatar(&self, id: PeerId, name: &str, size: f32) -> El<'_> {
-        let (glow, pulse) = self.glow(id);
-        avatar(id, name, size, glow, pulse)
+        avatar(id, name, size, self.glow(id))
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -1482,9 +1475,9 @@ impl App {
 
     fn room_stage(&self) -> El<'_> {
         let me = &self.snap.me;
-        let (glow, pulse) = self.glow(me.id);
+        let glow = self.glow(me.id);
         let you = if self.snap.pad_playing { "You · playing a sound" } else { "You" };
-        let mut tiles: Vec<El> = vec![participant(me.id, &me.name, you, glow, pulse, me.muted || me.deafened, false, None)];
+        let mut tiles: Vec<El> = vec![participant(me.id, &me.name, you, glow, me.muted || me.deafened, false, None)];
         for p in self.members(self.snap.channel) {
             let sub = if p.pad {
                 "playing a sound".to_string()
@@ -1494,8 +1487,8 @@ impl App {
                 latency(p.rtt_us)
             };
             let watch = p.sharing.is_some().then_some(Message::Watch(p.id));
-            let (glow, pulse) = self.glow(p.id);
-            tiles.push(participant(p.id, &p.name, &sub, glow, pulse, p.muted || p.deafened, p.sharing.is_some(), watch));
+            let glow = self.glow(p.id);
+            tiles.push(participant(p.id, &p.name, &sub, glow, p.muted || p.deafened, p.sharing.is_some(), watch));
         }
         let alone = tiles.len() == 1;
         let (name, host) = match self.current_channel() {
@@ -2182,15 +2175,15 @@ impl App {
 
 // --- small components -----------------------------------------------------
 
-/// `glow`, `pulse`: the speaking ring, see [`App::glow`].
-fn avatar<'a>(id: u64, name: &str, size: f32, glow: f32, pulse: f32) -> El<'a> {
+/// `glow`: the speaking border, see [`App::glow`].
+fn avatar<'a>(id: u64, name: &str, size: f32, glow: f32) -> El<'a> {
     let initial = name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_else(|| "?".into());
     container(text(initial).size(size * 0.42).font(BOLD))
         .width(size)
         .height(size)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(theme::avatar(avatar_color(id), glow, pulse, size))
+        .style(theme::avatar(avatar_color(id), glow, size))
         .into()
 }
 
@@ -2220,7 +2213,6 @@ fn participant<'a>(
     name: &str,
     subtitle: &str,
     glow: f32,
-    pulse: f32,
     silenced: bool,
     live: bool,
     on_press: Option<Message>,
@@ -2236,7 +2228,7 @@ fn participant<'a>(
 
     let body = container(
         column![
-            avatar(id, name, 76.0, glow, pulse),
+            avatar(id, name, 76.0, glow),
             Space::new().height(4),
             text(name.to_string()).size(15).font(SEMIBOLD),
             status,
@@ -2248,7 +2240,7 @@ fn participant<'a>(
     .height(186)
     .align_x(Alignment::Center)
     .align_y(Alignment::Center)
-    .style(theme::tile(glow, pulse));
+    .style(theme::tile(glow));
 
     match on_press {
         Some(msg) => mouse_area(body).on_press(msg).interaction(iced::mouse::Interaction::Pointer).into(),
