@@ -2,6 +2,11 @@
 # is published as release `build-N` (N = this workflow's run number) with
 # discostu.exe attached; running copies find it on their next launch and
 # update themselves (app/src/update.rs).
+#
+# The paths below include files shared with the broker (proto/, Cargo.toml,
+# Cargo.lock), so the `changes` job first works out whether the app itself
+# changed since the last published build; if not, nothing is published.
+# Run it by hand (workflow_dispatch) on master to publish regardless.
 name: App
 
 on:
@@ -14,6 +19,7 @@ on:
       - "Cargo.lock"
       - ".cargo/**"
       - ".github/workflows/app.yml"
+      - ".github/app-deps.py"
   pull_request:
     paths:
       - "app/**"
@@ -22,6 +28,7 @@ on:
       - "Cargo.lock"
       - ".cargo/**"
       - ".github/workflows/app.yml"
+      - ".github/app-deps.py"
   workflow_dispatch:
 
 # Builds publish in order: a newer push waits for the running one.
@@ -33,10 +40,65 @@ permissions:
   contents: read
 
 jobs:
+  # Compares with the commit of the latest release rather than the previous
+  # push, which may not have been published (cancelled, failed), or for a
+  # pull request with its base. The app changed if its sources, the shared
+  # crates or manifests did, or if Cargo.lock pins anything it builds from
+  # differently (.github/app-deps.py). A change to this workflow alone is
+  # built, to check it, but not published.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -o pipefail
+          deps() { python3 .github/app-deps.py "$1"; }
+          if [ "$EVENT" = workflow_dispatch ]; then
+            app=true workflow=false why="run by hand"
+          else
+            if [ "$EVENT" = pull_request ]; then
+              base=$PR_BASE
+            else
+              base=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .target_commitish 2>/dev/null || true)
+            fi
+            if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              app=true workflow=false why="nothing to compare with"
+            else
+              short=$(git rev-parse --short "$base")
+              if ! git diff --quiet "$base" HEAD -- app proto Cargo.toml .cargo; then
+                app=true why="app sources changed since $short"
+              elif ! old=$(git show "$base:Cargo.lock" | deps /dev/stdin) || ! new=$(deps Cargo.lock); then
+                app=true why="couldn't compare the app's dependencies with $short"
+              elif [ "$old" != "$new" ]; then
+                app=true why="the app's dependencies changed since $short"
+              else
+                app=false why="the app is unchanged since $short"
+              fi
+              git diff --quiet "$base" HEAD -- .github/workflows/app.yml .github/app-deps.py \
+                && workflow=false || workflow=true
+            fi
+          fi
+          [ "$app" = true ] || [ "$workflow" = true ] && build=true || build=false
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "publish=$app" >> "$GITHUB_OUTPUT"
+          echo "$why: build=$build publish=$app" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Tests and the release build share no compiled code (different profiles),
   # so they run side by side on two runners, each with its own cache.
   build:
     name: ${{ matrix.job }}
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: windows-latest
     strategy:
       matrix:
@@ -81,10 +143,13 @@ jobs:
           name: discostu-build-${{ github.run_number }}
           path: target/release/discostu.exe
 
-  # Publishes only once both the tests and the release build have passed.
+  # Publishes only once both the tests and the release build have passed,
+  # and only if the app changed.
   publish:
-    needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    needs: [changes, build]
+    if: >-
+      needs.changes.outputs.publish == 'true'
+      && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
       contents: write
