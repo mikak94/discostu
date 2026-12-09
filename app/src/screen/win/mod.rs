@@ -54,7 +54,7 @@ pub struct VideoHub {
     pub audio: bool,
     key_request: Arc<AtomicBool>,
     queues: Arc<Mutex<Vec<ViewerQueue>>>,
-    audio_targets: Arc<Mutex<Vec<(u64, Link)>>>,
+    audio_targets: Arc<Mutex<Vec<(u64, Link, super::Pass)>>>,
     next_viewer: AtomicU64,
     _capture: Mutex<Option<SendCell<Wgc>>>,
     _loopback: Mutex<Option<Loopback>>,
@@ -176,7 +176,7 @@ impl VideoHub {
             });
         }
 
-        let audio_targets: Arc<Mutex<Vec<(u64, Link)>>> = Arc::new(Mutex::new(Vec::new()));
+        let audio_targets: Arc<Mutex<Vec<(u64, Link, super::Pass)>>> = Arc::new(Mutex::new(Vec::new()));
         let loopback = if share_audio {
             let target = match source.kind {
                 super::SourceKind::Monitor { .. } => loopback::Target::AllExcept(std::process::id()),
@@ -194,8 +194,10 @@ impl VideoHub {
                     if block.len() == crate::audio::STEREO_BLOCK {
                         protocol::write_stream(&mut packet, seq, &block);
                         seq = seq.wrapping_add(1);
-                        for (_, link) in targets.lock().expect("targets").iter() {
-                            link.send(&packet);
+                        for (_, link, pass) in targets.lock().expect("targets").iter() {
+                            if !pass.is_revoked() {
+                                link.send(&packet);
+                            }
                         }
                         block.clear();
                     }
@@ -254,20 +256,24 @@ impl VideoHub {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Serves one viewer until it disconnects or sharing stops.
-    pub fn serve(self: &Arc<Self>, mut stream: BlockingSend, audio_to: Option<Link>) {
+    /// Serves one viewer until it disconnects, sharing stops or `pass` is
+    /// revoked.
+    pub fn serve(self: &Arc<Self>, mut stream: BlockingSend, audio_to: Option<Link>, pass: super::Pass) {
         let id = self.next_viewer.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = crossbeam_channel::bounded::<Arc<EncodedFrame>>(6);
         let resync = Arc::new(AtomicBool::new(false));
         self.queues.lock().expect("queues").push(ViewerQueue { id, tx, waiting_for_key: true, resync: resync.clone() });
         self.key_request.store(true, Ordering::Relaxed);
         if let Some(link) = audio_to {
-            self.audio_targets.lock().expect("targets").push((id, link));
+            self.audio_targets.lock().expect("targets").push((id, link, pass.clone()));
         }
         self.viewers.fetch_add(1, Ordering::Relaxed);
 
-        while !self.is_stopped() {
+        while !self.is_stopped() && !pass.is_revoked() {
             let Ok(frame) = rx.recv_timeout(Duration::from_millis(250)) else { continue };
+            if pass.is_revoked() {
+                break;
+            }
             if rx.len() >= 3 {
                 // Network can't keep up: drop the backlog and resync on a keyframe.
                 while rx.try_recv().is_ok() {}
@@ -280,7 +286,7 @@ impl VideoHub {
             }
         }
         self.queues.lock().expect("queues").retain(|q| q.id != id);
-        self.audio_targets.lock().expect("targets").retain(|(v, _)| *v != id);
+        self.audio_targets.lock().expect("targets").retain(|(v, _, _)| *v != id);
         self.viewers.fetch_sub(1, Ordering::Relaxed);
         stream.close();
     }

@@ -1,10 +1,10 @@
 //! `discostu --headless [--share | --share-window <title>] [--watch] [--seconds N]
-//!   [--create-channel <name>] [--join-any] [--diagnostics <after seconds>] [--stop-share-after <seconds>]
+//!   [--create-channel <name>] [--join-any (once)] [--diagnostics <after seconds>] [--stop-share-after <seconds>]
 //!   [--group <code> | --new-group [name] | --no-group] [--broker <host[:port]> | --no-broker]
 //!   [--leave-after <seconds>] [--share-at <seconds>] [--pad <id> --pad-at <seconds>]
 //!   [--add-pad <file>]`
 //!
-//! `--add-pad <file>` adds a sound to the group's soundpad; `--pad` plays one (e.g. `builtin:drumroll`) once in a channel.
+//! `--share` starts sharing once in a channel; `--add-pad <file>` adds a sound to the group's soundpad; `--pad` plays one (e.g. `builtin:drumroll`) once in a channel.
 //!
 //! Runs the engine without a window and prints a status line per second.
 //! Handy for diagnosing networks and for testing two instances on one
@@ -91,10 +91,11 @@ pub fn run(args: &[String]) {
             None => println!("nothing to share matched"),
         }
     };
-    if flag("--share") || wanted_window.is_some() {
-        share();
-    }
+    // Shares go to our channel only, so `--share` waits until we're in one.
+    let mut share_pending = flag("--share") || wanted_window.is_some();
 
+    // `--join-any` joins once: after `--leave-after` we stay out.
+    let mut joined_any = false;
     let start = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -125,6 +126,10 @@ pub fn run(args: &[String]) {
                 h.codec,
                 if h.audio { " + audio" } else { "" }
             );
+        }
+        if let Some(id) = s.watching {
+            let name = s.peers.iter().find(|p| p.id == id).map_or("?", |p| p.name.as_str());
+            line += &format!(" | watching {name}");
         }
         line += &format!(" | broker {:?} upnp {:?}", s.internet.status, s.internet.portmap);
         for w in &s.internet.waiting {
@@ -218,11 +223,15 @@ pub fn run(args: &[String]) {
             create = None;
         }
         if flag("--join-any")
+            && !joined_any
             && s.channel.is_none()
             && let Some(c) = s.channels.iter().find(|c| !c.mine)
         {
             match engine.join(Some(c.at)) {
-                Ok(()) => println!("joined {} (hosted by {})", c.name, c.host),
+                Ok(()) => {
+                    joined_any = true;
+                    println!("joined {} (hosted by {})", c.name, c.host)
+                }
                 Err(e) => println!("join failed: {e}"),
             }
         }
@@ -231,7 +240,8 @@ pub fn run(args: &[String]) {
             println!("left the channel");
         }
         let at = |f: &str| value(f).and_then(|s| s.parse::<u64>().ok()) == Some(start.elapsed().as_secs());
-        if at("--share-at") {
+        if at("--share-at") || (share_pending && s.channel.is_some()) {
+            share_pending = false;
             share();
         }
         if at("--pad-at")

@@ -1128,7 +1128,9 @@ impl App {
         ]
         .spacing(10)
         .padding([8, 12]);
-        if p.sharing.is_some() && self.snap.watching != Some(p.id) {
+        // Only people in our channel share with us.
+        let with_us = self.snap.channel.is_some() && p.channel == self.snap.channel;
+        if p.sharing.is_some() && with_us && self.snap.watching != Some(p.id) {
             details = details.push(
                 button(
                     row![icon(Icon::Eye, 14.0, Color::WHITE), text("Watch screen").size(13)]
@@ -1305,8 +1307,10 @@ impl App {
         };
         let settings = btn(Icon::Sliders, Tone::Normal, TEXT, "Settings", Message::OpenSettings);
 
-        let mut items = row![mic, deafen, share].spacing(10).align_y(Alignment::Center);
+        // Sharing and the soundpad are for our channel, so need one.
+        let mut items = row![mic, deafen].spacing(10).align_y(Alignment::Center);
         if self.snap.channel.is_some() {
+            items = items.push(share);
             let (tone, fg) = if self.pad_open { (Tone::Active, BG) } else { (Tone::Normal, TEXT) };
             items = items.push(btn(Icon::Volume, tone, fg, "Soundpad", Message::TogglePad));
         }

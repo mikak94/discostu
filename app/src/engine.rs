@@ -31,7 +31,7 @@ use crate::config::{Config, SavedGroup};
 use crate::soundpad::{self, PadView};
 use crate::net::{self, Link, portmap::PortMap, quic};
 use crate::protocol::{Channel, ChannelId, ChannelRef, Ctrl, PeerId, PeerStatus, ShareInfo};
-use crate::screen::{Hub, HubStats, Source, VideoSink, VideoStats, Viewer};
+use crate::screen::{Hub, HubStats, Pass, Source, VideoSink, VideoStats, Viewer};
 
 /// Most a quiet mic can be boosted.
 pub const MAX_MIC_GAIN_DB: f32 = 30.0;
@@ -112,6 +112,8 @@ pub struct Engine {
     /// Our status as peers and the broker last got it (see [`Engine::publish`]).
     status: watch::Sender<PeerStatus>,
     share: Mutex<Option<Hub>>,
+    /// Who we're sending our screen to (see [`Engine::enforce_viewers`]).
+    screen_viewers: Mutex<Vec<ScreenViewer>>,
     watching: Mutex<Option<(PeerId, Viewer)>>,
     serials: AtomicU64,
     muted: AtomicBool,
@@ -142,6 +144,13 @@ pub struct Engine {
     shares: Mutex<ShareScene>,
     /// Soundpad sounds decoded so far.
     pads: soundpad::Cache,
+}
+
+/// Someone we're sending our screen to, over its own connection.
+struct ScreenViewer {
+    peer: PeerId,
+    conn: quinn::Connection,
+    pass: Pass,
 }
 
 /// What [`Engine::share_cues`] compares against.
@@ -325,6 +334,7 @@ impl Engine {
             connecting: Mutex::new(HashSet::new()),
             status: watch::Sender::new(status),
             share: Mutex::new(None),
+            screen_viewers: Mutex::new(Vec::new()),
             watching: Mutex::new(None),
             serials: AtomicU64::new(1),
             muted: AtomicBool::new(false),
@@ -365,6 +375,7 @@ impl Engine {
     /// [`Self::publish`], any status nobody published.
     fn housekeeping(&self) {
         self.reap_share();
+        self.enforce_viewers();
         self.publish();
     }
 
@@ -432,7 +443,8 @@ impl Engine {
             }
         }
         let mut last = self.shares.lock();
-        let (mut started, mut ended) = (mine && !last.mine, !mine && last.mine);
+        // Leaving the channel ends our share too; its leave sound covers both.
+        let (mut started, mut ended) = (mine && !last.mine, !mine && last.mine && last.here == here);
         if last.here == here {
             started |= sharing.iter().any(|id| last.present.contains(id) && !last.sharing.contains(id));
             ended |= last.sharing.iter().any(|id| present.contains(id) && !sharing.contains(id));
@@ -848,6 +860,11 @@ impl Engine {
             *self.channel.lock() = None;
             *self.notice.lock() = Some("The channel was deleted by the person who made it.".into());
         }
+        if here.is_none() {
+            // We share with our channel only; out of voice, nobody may watch.
+            self.stop_share();
+        }
+        let before = self.company.lock().0;
         {
             let mut company = self.company.lock();
             let peers = self.peers.read();
@@ -875,10 +892,31 @@ impl Engine {
             }
             *company = (here, with_us);
         }
+        self.enforce_viewers();
+        self.stop_watching_elsewhere(before, here);
         if here != current {
             self.publish();
         } else {
             self.share_cues();
+        }
+    }
+
+    /// We watch people in our channel only: stops watching once they or we
+    /// left it (they stop sending us anything then anyway).
+    fn stop_watching_elsewhere(&self, before: Option<ChannelRef>, here: Option<ChannelRef>) {
+        let Some(id) = self.watching.lock().as_ref().map(|(id, _)| *id) else { return };
+        let with_us = here.is_some() && self.peers.read().get(&id).is_some_and(|p| p.status.lock().channel == here);
+        if with_us {
+            return;
+        }
+        {
+            let mut w = self.watching.lock();
+            if w.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                *w = None;
+            }
+        }
+        if here.is_some() && before == here {
+            self.notify(format!("{} left the channel, so their screen closed.", self.name_of(id)));
         }
     }
 
@@ -946,8 +984,12 @@ impl Engine {
         self.publish();
     }
 
-    /// Starts sharing `source`. Returns a warning if it had to fall back.
+    /// Starts sharing `source` with our channel. Returns a warning if it had
+    /// to fall back.
     pub fn start_share(&self, source: &Source) -> Result<Option<String>, String> {
+        if self.channel.lock().is_none() {
+            return Err("join a channel to share your screen".into());
+        }
         self.stop_share();
         let audio = self.cfg.lock().share_audio;
         let (hub, warning) = Hub::start(source, audio)?;
@@ -961,8 +1003,56 @@ impl Engine {
         let hub = self.share.lock().take();
         if let Some(hub) = hub {
             hub.stop();
+            self.enforce_viewers();
             self.publish();
         }
+    }
+
+    /// May `id` be sent our screen? Only while we share and they're in our
+    /// channel, as far as their last status says.
+    fn may_watch(&self, id: PeerId) -> bool {
+        let here = *self.channel.lock();
+        if here.is_none() {
+            return false;
+        }
+        let sharing = self.share.lock().as_ref().is_some_and(|h| !h.is_stopped());
+        sharing && self.peers.read().get(&id).is_some_and(|p| p.status.lock().channel == here)
+    }
+
+    /// Lets `id` watch our screen over `conn`, if they may. The serve loop
+    /// must stop once the returned pass is revoked.
+    pub fn admit_viewer(&self, id: PeerId, conn: &quinn::Connection) -> Option<Pass> {
+        // Checked under the list's lock, so `enforce_viewers` can't miss them.
+        let mut viewers = self.screen_viewers.lock();
+        if !self.may_watch(id) {
+            return None;
+        }
+        let pass = Pass::default();
+        viewers.push(ScreenViewer { peer: id, conn: conn.clone(), pass: pass.clone() });
+        Some(pass)
+    }
+
+    /// A serve loop has ended.
+    pub fn viewer_done(&self, pass: &Pass) {
+        self.screen_viewers.lock().retain(|v| !v.pass.same(pass));
+    }
+
+    /// Cuts off everyone who may no longer watch our screen: they left our
+    /// channel, we left it or stopped sharing, or they went away. Runs on
+    /// every reroute (each status change, peer coming or going, and our own
+    /// moves) and on the housekeeping tick.
+    pub fn enforce_viewers(&self) {
+        self.screen_viewers.lock().retain(|v| {
+            if v.conn.close_reason().is_some() {
+                return false;
+            }
+            if self.may_watch(v.peer) {
+                return true;
+            }
+            v.pass.revoke();
+            quic::not_in_channel(&v.conn);
+            false
+        });
     }
 
     /// Cleans up a share that ended by itself (the shared window closed, the
@@ -981,8 +1071,13 @@ impl Engine {
     }
 
     /// Opens a second connection to the peer for their screen (blocking).
+    /// Only someone in our channel shares with us.
     pub fn watch(self: &Arc<Self>, id: PeerId) -> Result<(), String> {
         let peer = self.peers.read().get(&id).cloned().ok_or("peer is gone")?;
+        let here = *self.channel.lock();
+        if here.is_none() || peer.status.lock().channel != here {
+            return Err("join their channel to watch".into());
+        }
         let (conn, send, recv) = net::block_on(quic::open_screen(self.clone(), peer.addr, id))?;
         let viewer = Viewer::start(conn, send, recv, peer.clock_offset_us.clone())?;
         *self.watching.lock() = Some((id, viewer));

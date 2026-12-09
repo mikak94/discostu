@@ -113,8 +113,9 @@ impl ShareHub {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Serves one viewer until it disconnects or sharing stops.
-    pub fn serve(self: &Arc<Self>, mut stream: BlockingSend) {
+    /// Serves one viewer until it disconnects, sharing stops or `pass` is
+    /// revoked.
+    pub fn serve(self: &Arc<Self>, mut stream: BlockingSend, pass: &super::Pass) {
         self.viewers.fetch_add(1, Ordering::Relaxed);
         let mut known: Vec<u64> = Vec::new();
         let mut sent_frame = 0u64;
@@ -123,7 +124,7 @@ impl ShareHub {
             let (frame, cursor, cursor_seq) = {
                 let mut l = self.latest.lock().expect("hub lock");
                 loop {
-                    if self.is_stopped() {
+                    if self.is_stopped() || pass.is_revoked() {
                         break;
                     }
                     let new_frame = l.frame.as_ref().is_some_and(|f| f.number != sent_frame);
@@ -134,7 +135,7 @@ impl ShareHub {
                 }
                 (l.frame.clone(), l.cursor, l.cursor_seq)
             };
-            if self.is_stopped() {
+            if self.is_stopped() || pass.is_revoked() {
                 break;
             }
             let result = match frame.filter(|f| f.number != sent_frame) {

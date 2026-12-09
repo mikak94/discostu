@@ -186,6 +186,12 @@ PyTorch, DNS Challenge speech and noise) lives in `train/`; see
 
 ## Screen sharing
 
+You share with your channel only. The sharer's app enforces it: it refuses
+anyone not in its channel, and the moment a viewer (or the sharer) leaves
+or switches channels it cuts that viewer off, video and share audio alike.
+Leaving voice stops your share, and you need to be in a channel to start
+one.
+
 Windows Graphics Capture (a whole screen or a single window, cursor
 included) → D3D11 video processor BGRA→NV12 on the GPU → **hardware H.264**
 through Media Foundation (NVENC / AMF / Quick Sync) in low-latency mode, no

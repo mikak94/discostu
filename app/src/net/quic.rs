@@ -101,6 +101,24 @@ fn refuse(conn: &quinn::Connection) {
     conn.close(3u32.into(), b"not in your group");
 }
 
+const NOT_SHARING: u32 = 4;
+const NOT_IN_CHANNEL: u32 = 5;
+
+/// Ends a screen connection to someone not in our channel.
+pub fn not_in_channel(conn: &quinn::Connection) {
+    conn.close(NOT_IN_CHANNEL.into(), b"not in your channel");
+}
+
+/// Why a sharer closed a screen connection before it started.
+fn screen_refusal(conn: &quinn::Connection) -> String {
+    match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(c)) if c.error_code == NOT_IN_CHANNEL.into() => {
+            "they're not in your channel".into()
+        }
+        _ => "they're not sharing any more".into(),
+    }
+}
+
 async fn accept(engine: Arc<Engine>, incoming: quinn::Incoming) -> Option<()> {
     let conn = incoming.await.ok()?;
     let id = tls::remote_id(&conn)?;
@@ -118,17 +136,30 @@ async fn accept(engine: Arc<Engine>, incoming: quinn::Incoming) -> Option<()> {
         StreamKind::Screen => {
             // A peer wants to watch our screen; its audio goes over the
             // peer's main connection as datagrams.
+            // Only people in our channel, and only while they (and we) stay.
             let Some(hub) = engine.share_hub() else {
-                conn.close(4u32.into(), b"not sharing");
+                conn.close(NOT_SHARING.into(), b"not sharing");
+                return None;
+            };
+            let Some(pass) = engine.admit_viewer(id, &conn) else {
+                not_in_channel(&conn);
                 return None;
             };
             let link = engine.peers.read().get(&id).map(|p| p.link());
-            wire::send_msg(&mut send, &hello(&engine, &conn, StreamKind::Screen)?).await.ok()?;
+            let Some(ours) = hello(&engine, &conn, StreamKind::Screen) else {
+                engine.viewer_done(&pass);
+                return None;
+            };
+            if wire::send_msg(&mut send, &ours).await.is_err() {
+                engine.viewer_done(&pass);
+                return None;
+            }
             let writer = BlockingSend::new(send);
             std::thread::Builder::new()
                 .name("screen-serve".into())
                 .spawn(move || {
-                    hub.serve(writer, link);
+                    hub.serve(writer, link, pass.clone());
+                    engine.viewer_done(&pass);
                     conn.close(0u32.into(), b"done");
                 })
                 .ok()?;
@@ -248,7 +279,7 @@ pub async fn open_screen(
         .await
         .ok()
         .flatten()
-        .ok_or("they're not sharing any more")?;
+        .ok_or_else(|| screen_refusal(&conn))?;
     if !admitted(&engine, &conn, expected, &theirs) {
         refuse(&conn);
         return Err("not in your group".into());

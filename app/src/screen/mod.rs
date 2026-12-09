@@ -85,6 +85,28 @@ pub fn thumbnail(source: &Source) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
+/// One viewer's right to our screen. Only people in our channel get one,
+/// and the engine revokes it the moment they or we leave it
+/// ([`crate::engine::Engine::enforce_viewers`]). The serve loops check it
+/// before every frame they send and stop; nothing more goes to that viewer,
+/// video or share audio.
+#[derive(Clone, Default)]
+pub struct Pass(Arc<AtomicBool>);
+
+impl Pass {
+    pub fn revoke(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn same(&self, other: &Pass) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// An active share, whichever pipeline carries it.
 #[derive(Clone)]
 pub enum Hub {
@@ -176,14 +198,16 @@ impl Hub {
         }
     }
 
-    pub fn serve(&self, stream: BlockingSend, audio_to: Option<Link>) {
+    /// Serves one viewer until it disconnects, sharing stops or `pass` is
+    /// revoked.
+    pub fn serve(&self, stream: BlockingSend, audio_to: Option<Link>, pass: Pass) {
         match self {
             Hub::Tiles(h) => {
                 let _ = audio_to;
-                h.serve(stream)
+                h.serve(stream, &pass)
             }
             #[cfg(windows)]
-            Hub::Video(h) => h.serve(stream, audio_to),
+            Hub::Video(h) => h.serve(stream, audio_to, pass),
         }
     }
 }
