@@ -120,8 +120,7 @@ def build(path, channels, inserts, sounds, tempo=120.0):
     for p, (name, start, length, _) in enumerate(sounds, 1):
         a, L = round(start * PPQ), round(length * PPQ)
         items += u(a, 4) + item[4:6] + u(0x5000 + p, 2) + u(L, 4) + u(TRACK1 - p + 1, 2) + item[14:28] + u(L, 4) + item[32:]
-        markers += [[148, u(a, 4)], [33, u(4, 1)], [34, u(4, 1)], [46, u(0, 1)], [45, u(0, 1)],
-                    [168, u(0, 4)], [101, u(0, 2)], [205, utf16(name)]]
+        markers += marker(a, name)
     rest[pl][1] = items
     rest[pl + 1:pl + 1] = markers
 
@@ -164,3 +163,51 @@ def build(path, channels, inserts, sounds, tempo=120.0):
         rest[a:b] = slots(k, inserts.get(k, ("", []))[1])
     hdr = header[:2] + u(len(chans), 2) + header[4:]
     flp.write(path, hdr, out + rest)
+
+
+def marker(pos, name):
+    return [[148, u(pos, 4)], [33, u(4, 1)], [34, u(4, 1)], [46, u(0, 1)], [45, u(0, 1)],
+            [168, u(0, 4)], [101, u(0, 2)], [205, utf16(name)]]
+
+
+def append(path, sounds):
+    """Add sounds to an existing project (one FL saved), leaving the rest as is.
+    sounds: [(name, length beats, notes)], notes as in build(), channel =
+    channel index in that project. Each gets a new pattern, a clip after the
+    last one on the next free track, and a marker."""
+    header, evs = flp.read(path)
+    evs = [list(x) for x in evs]
+    arr = next(i for i, (e, _) in enumerate(evs) if e == 241)
+    first_ch = next(i for i, (e, _) in enumerate(evs) if e == 64)
+    pats = [i for i, (e, _) in enumerate(evs[:arr]) if e == 65]
+    last = max(int.from_bytes(evs[i][1], "little") for i in pats)
+    # the newest pattern's notes (before the channels) and its metadata block (after)
+    notes_at = max(i for i in pats if i < first_ch and int.from_bytes(evs[i][1], "little") == last)
+    meta_at = max(i for i in pats if i > first_ch and int.from_bytes(evs[i][1], "little") == last)
+    meta_end = next(i for i in range(meta_at + 1, arr) if evs[i][0] in (64, 65, 99))
+    meta = evs[meta_at:meta_end]
+    pl = next(i for i in range(arr, len(evs)) if evs[i][0] == 233)
+    items = evs[pl][1]
+    rows = [items[k:k + 80] for k in range(0, len(items), 80)]
+    end = max(int.from_bytes(r[0:4], "little") + int.from_bytes(r[8:12], "little") for r in rows)
+    track = min(int.from_bytes(r[12:14], "little") for r in rows) - 1
+    ident = max(int.from_bytes(r[32:36], "little") for r in rows) + 1
+    tracks_at = next(i for i in range(pl, len(evs)) if evs[i][0] == 238)
+    last_marker = max([i for i in range(pl, tracks_at) if evs[i][0] == 205], default=pl)
+
+    notes, metas, markers = [], [], []
+    for k, (name, length, ns) in enumerate(sounds):
+        p, L = last + 1 + k, round(length * PPQ)
+        notes += [[65, u(p, 2)], [224, notes_event(ns)]]
+        metas += [[e, u(p, 2) if e == 65 else utf16(name) if e == 193 else v] for e, v in meta]
+        r = rows[-1]
+        items += (u(end, 4) + r[4:6] + u(0x5000 + p, 2) + u(L, 4) + u(track - k, 2) + r[14:28]
+                  + u(L, 4) + u(ident + k, 4) + r[36:])
+        markers += marker(end, name)
+        end += L
+    evs[pl][1] = items
+    # insert from the back so the earlier indices stay valid
+    evs[last_marker + 1:last_marker + 1] = markers
+    evs[meta_end:meta_end] = metas
+    evs[notes_at + 2:notes_at + 2] = notes
+    flp.write(path, header, evs)

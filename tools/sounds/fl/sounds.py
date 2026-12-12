@@ -7,6 +7,7 @@
 
     uv run tools/sounds/fl/sounds.py            # build projects/sounds.flp if missing, render
     uv run tools/sounds/fl/sounds.py --rebuild  # overwrite the project from the spec below
+    uv run tools/sounds/fl/sounds.py --add      # append spec sounds the saved project lacks
     uv run tools/sounds/fl/split.py --install   # cut the render into the app's files
 
 The project is only written when missing, so open projects/sounds.flp in FL,
@@ -35,7 +36,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import flp  # noqa: E402
-from build import FL, build, text  # noqa: E402
+from build import FL, append, build, text  # noqa: E402
 
 PROJECT = os.path.join(HERE, "projects", "sounds.flp")
 OUT = os.path.join(HERE, "out")
@@ -102,10 +103,10 @@ def sound(name, length):
 
 # --- Events: only you hear these; short, soft, under a voice. ---------------
 
-def chime(keys):
+def chime(keys, gap=0.11):
     out = []
     for i, k in enumerate(keys):
-        out += [n("Rhodes", i * 0.11, 0.35, k, 0.75 + 0.1 * i), n("Glass", i * 0.11, 0.3, k + 12, 0.5)]
+        out += [n("Rhodes", i * gap, 0.35, k, 0.75 + 0.1 * i), n("Glass", i * gap, 0.3, k + 12, 0.5)]
     return out
 
 
@@ -147,6 +148,17 @@ def _():
 @sound("events/viewer_left", 0.8)
 def _():
     return [n("Marimba", 0.0, 0.08, E6, 0.65), n("Marimba", 0.055, 0.12, A5, 0.55)]
+
+
+# someone else joins / leaves your channel
+@sound("events/enters", 1.5)
+def _():
+    return chime([A5, E6], gap=0.16)
+
+
+@sound("events/leaves", 1.5)
+def _():
+    return chime([E6, A5], gap=0.16)
 
 
 # --- Soundpad: everyone hears these; big and characterful. ----------------
@@ -215,10 +227,26 @@ def _():
 GAP = 1.5  # seconds of room after each sound, for reverb tails
 
 
+def slot_beats(length, last):
+    """Room for a sound in the playlist, in whole beats. The last gets extra:
+    FL's render stops at the end of the last clip."""
+    return -(-(length + GAP + (2.0 if last else 0)) * BPS // 1)
+
+
+def add_missing(path):
+    """Append the spec's sounds that the saved project has no marker for."""
+    have = {name for name, _ in markers(path)}
+    new = [s for s in SOUNDS if s[0] not in have]
+    if new:
+        append(path, [(name, slot_beats(length, i == len(new) - 1), notes)
+                      for i, (name, length, notes) in enumerate(new)])
+    return [s[0] for s in new]
+
+
 def write_project(path):
     sounds, t = [], 0.0
     for name, length, notes in SOUNDS:
-        slot = -(-(length + GAP + (2.0 if name == SOUNDS[-1][0] else 0)) * BPS // 1)  # whole beats
+        slot = slot_beats(length, name == SOUNDS[-1][0])
         sounds.append((name, t, slot, notes))
         t += slot
     channels = [(label, *CHANNELS[label]) for label in LABELS]
@@ -284,10 +312,15 @@ def add_cues(wav, cues):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rebuild", action="store_true", help="overwrite projects/sounds.flp from the spec")
+    ap.add_argument("--add", action="store_true",
+                    help="append the spec's sounds the project has no marker for, keeping the rest")
     a = ap.parse_args()
     if a.rebuild or not os.path.exists(PROJECT):
         write_project(PROJECT)
         print(f"wrote {PROJECT}")
+    elif a.add:
+        for name in add_missing(PROJECT):
+            print(f"added {name} to {PROJECT}")
     cues = markers(PROJECT)
     if not cues:
         raise SystemExit("the project has no playlist markers to cut at")

@@ -50,8 +50,8 @@ impl Cue {
 
     fn sound(self) -> &'static [u8] {
         match self {
-            Cue::Enter => include_bytes!("../../assets/sounds/enters.wav"),
-            Cue::Leave => include_bytes!("../../assets/sounds/leaves.wav"),
+            Cue::Enter => include_bytes!("../../assets/sounds/events/enters.wav"),
+            Cue::Leave => include_bytes!("../../assets/sounds/events/leaves.wav"),
             Cue::YouJoined => include_bytes!("../../assets/sounds/events/you_joined_channel.wav"),
             Cue::YouLeft => include_bytes!("../../assets/sounds/events/you_left_channel.wav"),
             Cue::YouSwitched => include_bytes!("../../assets/sounds/events/you_switched_channel.wav"),

@@ -88,14 +88,16 @@ Only you hear these, and only for your own channel:
 
 | When | File (`app/assets/sounds/`) |
 |---|---|
-| Someone joins / leaves your channel | `enters.wav` / `leaves.wav` |
+| Someone joins / leaves your channel | `events/enters.wav` / `events/leaves.wav` |
 | You join a channel / disconnect / move to another channel | `events/you_joined_channel.wav` / `events/you_left_channel.wav` / `events/you_switched_channel.wav` |
 | Someone in your channel (or you) starts / stops sharing a screen | `events/stream_started.wav` / `events/stream_ended.wav` |
 | Someone starts / stops watching your share (only you, the sharer, hear it) | `events/viewer_joined.wav` / `events/viewer_left.wav` |
 
 Coming or going while sharing plays only the join/leave sound. The files in
-`events/` and `soundpad/` are synthesized placeholders: replace them with real
-recordings under the same names (16-bit WAV, any rate, mono or stereo).
+`events/` and `soundpad/` are made in one FL Studio project,
+`tools/sounds/fl/projects/sounds.flp`: `tools/sounds/fl/sounds.py` renders it
+and `split.py --install` cuts the render into these files. Any WAV under the
+same name works too (16- or 24-bit, any rate, mono or stereo).
 
 ## Soundpad
 

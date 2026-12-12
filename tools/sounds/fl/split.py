@@ -10,11 +10,12 @@
 
 Each cue (a RIFF cue point labelled e.g. "soundpad/airhorn", or an entry of a
 .cues.json file) starts a sound that runs to the next cue. Each piece is
-trimmed to its first sound, its tail cut once decayed (with a short fade),
-resampled to 48 kHz and written as 24-bit stereo, levelled as
-the sound brief asks (tools/sounds/README.md on claude/sound-brief-1797083973): event sounds (events/...) to a fixed peak
-matching enters.wav / leaves.wav, soundpad sounds to -16 LUFS with true peak
-under -1 dBTP.
+trimmed at both ends where it is more than 60 dB below its loudest moment
+(inaudible), with a 20 ms fade-out, resampled to 48 kHz and written as 24-bit
+stereo, levelled as
+the sound brief asks (tools/sounds/README.md on claude/sound-brief-1797083973):
+event sounds (events/...) to a fixed peak, as the original enters.wav /
+leaves.wav had, soundpad sounds to -16 LUFS with true peak under -1 dBTP.
 """
 import argparse
 import json
@@ -32,11 +33,12 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 ASSETS = os.path.join(ROOT, "app", "assets", "sounds")
 SR = 48000
 
-# Event sounds: peak in dBFS, longest length in seconds.
-EVENT_PEAK = {"default": -18, "you_switched_channel": -19, "viewer_joined": -21, "viewer_left": -21}
-EVENT_MAX = {"default": 1.2, "you_switched_channel": 1.0, "viewer_joined": 0.6, "viewer_left": 0.6}
-PAD_LUFS, PAD_MAX = -16.0, 4.5
-TAIL_DB = {"events": -55, "soundpad": -45}  # cut the tail once this far below the peak
+# Event sounds: peak in dBFS.
+EVENT_PEAK = {"default": -18, "you_switched_channel": -19, "viewer_joined": -21, "viewer_left": -21,
+              "enters": -17.5, "leaves": -18.5}  # as the old enters.wav / leaves.wav
+PAD_LUFS = -16.0
+SILENCE_DB = -60  # below the sound's loudest 10 ms: inaudible, trimmed off both ends
+MAX_S = {"events": 3.0, "soundpad": 10.0}  # the brief's limits; longer gets cut with a fade
 
 
 def read_cues(wav):
@@ -71,28 +73,51 @@ def finish(x, sr, name):
     if sr != SR:
         g = np.gcd(SR, sr)
         x = resample_poly(x, SR // g, sr // g, axis=0)
-    level = np.abs(x).max(1)
-    pk = level.max()
-    if pk < 1e-5:
+    if np.abs(x).max() < 1e-5:
         raise SystemExit(f"{name}: silent")
-    start = max(0, int(np.argmax(level > pk * 10 ** (-45 / 20))) - SR // 2000)
-    win = SR // 100
-    env = np.sqrt(np.convolve(x.mean(1) ** 2, np.ones(win) / win, "same"))
-    loud = np.nonzero(env > env.max() * 10 ** (TAIL_DB.get(kind, -50) / 20))[0]
-    longest = EVENT_MAX.get(base, EVENT_MAX["default"]) if kind == "events" else PAD_MAX
-    end = min(len(x), loud[-1] + SR // 50, start + int(longest * SR))
+    win = SR // 100  # 10 ms loudness, both channels
+    env = np.sqrt(np.convolve((x ** 2).mean(1), np.ones(win) / win, "same"))
+    if env[-SR // 50:].max() > env.max() * 10 ** (-40 / 20):
+        print(f"  warning: {name} is still loud where the next cue starts: it is cut short,"
+              " or the next sound starts before its marker")
+    audible = np.nonzero(env > env.max() * 10 ** (SILENCE_DB / 20))[0]
+    start = max(0, audible[0] - win // 2)
+    end = min(len(x), audible[-1] + win // 2)
+    fade = int(0.02 * SR)
+    if end == len(x):  # still fading out where the next cue starts
+        tail = 20 * np.log10(env[-win:].max() / env.max())
+        print(f"  note: {name} is only {tail:.0f} dB down at the next cue: faded out over 0.3 s;"
+              " more room before the next sound would keep the whole tail")
+        fade = int(0.3 * SR)
+    if end - start > MAX_S[kind] * SR:
+        print(f"  warning: {name} cut to {MAX_S[kind]} s")
+        end, fade = start + int(MAX_S[kind] * SR), int(0.25 * SR)
     y = x[start:end].copy()
-    fade = min(len(y) // 3, int(0.25 * SR))
+    fade = min(len(y) // 3, fade)
     y[-fade:] *= np.linspace(1, 0, fade)[:, None] ** 2
     y[:SR // 2000] *= np.linspace(0, 1, SR // 2000)[:, None]  # 0.5 ms de-click
     if kind == "events":
         y *= 10 ** (EVENT_PEAK.get(base, EVENT_PEAK["default"]) / 20) / np.abs(y).max()
     else:
         meter = pyloudnorm.Meter(SR)
-        y *= 10 ** ((PAD_LUFS - meter.integrated_loudness(y)) / 20)
-        if np.abs(resample_poly(y, 4, 1, axis=0)).max() > 10 ** (-1 / 20):
-            y = np.tanh(y / 0.89) * 0.89  # soft-clip the few peaks above -1 dBTP
-            y *= 10 ** ((PAD_LUFS - meter.integrated_loudness(y)) / 20)
+
+        def level(y):
+            # twice: a gain change moves quiet blocks across the meter's -70 LUFS gate
+            for _ in range(2):
+                y = y * 10 ** ((PAD_LUFS - meter.integrated_loudness(y)) / 20)
+            return y
+
+        def true_peak(y):
+            return np.abs(resample_poly(y, 4, 1, axis=0)).max()
+
+        y = base = level(y)
+        ceiling = 0.89
+        while true_peak(y) > 10 ** (-1.05 / 20) and ceiling > 0.2:
+            # soft-clip the few peaks above -1 dBTP, lower each time levelling pushes them back up
+            y = level(np.tanh(base / ceiling) * ceiling)
+            ceiling *= 0.93
+        if true_peak(y) > 10 ** (-1 / 20):
+            print(f"  warning: {name} peaks above -1 dBTP at {PAD_LUFS} LUFS")
     if y.shape[1] == 1:
         y = np.repeat(y, 2, 1)
     return y
